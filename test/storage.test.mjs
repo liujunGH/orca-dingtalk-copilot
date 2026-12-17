@@ -137,6 +137,36 @@ test('removes orphan job and seen keys on load', async () => {
   assert.ok(!keys.includes('seen.1'))
 })
 
+test('persists aggregation, media and sync fields without dropping them on load', async () => {
+  const id = 'syncfields1'
+  const storage = memoryStorage()
+  await createRuntimeRepository(storage).save({
+    jobs: [makeJob(id, {
+      status: 'unknown',
+      errorStage: 'timeout',
+      sessionChat: 'chat-1',
+      requestId: 'req-1',
+      sourceMessageIds: ['m1', 'm2'],
+      mediaRefs: [{ mediaId: '@img', messageId: 'm2', conversationId: 'cid', label: '图片消息' }],
+      mediaFiles: ['/tmp/media/a.png'],
+      mediaErrors: ['第 2 张截图：下载失败'],
+      manualInterjection: true,
+      reviewNote: '检测到人工插话'
+    })],
+    sessions: {},
+    seen: []
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.jobs.length, 1)
+  assert.deepEqual(loaded.jobs[0].sourceMessageIds, ['m1', 'm2'])
+  assert.equal(loaded.jobs[0].mediaRefs[0].mediaId, '@img')
+  assert.equal(loaded.jobs[0].sessionChat, 'chat-1')
+  assert.equal(loaded.jobs[0].requestId, 'req-1')
+  assert.equal(loaded.jobs[0].manualInterjection, true)
+  assert.equal(loaded.jobs[0].reviewNote, '检测到人工插话')
+  assert.deepEqual(loaded.jobs[0].mediaErrors, ['第 2 张截图：下载失败'])
+})
+
 test('persists simulated jobs, readable names and simulated terminal status', async () => {
   const id = 'simulated1'
   const storage = memoryStorage()

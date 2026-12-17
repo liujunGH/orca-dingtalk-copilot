@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import * as main from './worker'
 
-async function waitUntil(check: () => Promise<boolean>, attempts = 250, pause = 20) {
+async function waitUntil(check: () => Promise<boolean>, attempts = 1500, pause = 20) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (await check()) return
     await delay(pause)
@@ -223,7 +223,7 @@ if (args.includes('+listen-im')) {
         pendingSimulations.every((item: any) => item.status === 'review')
     })
     sendLines = (await readFile(binary + '.send', 'utf8')).trim().split('\n').map(line => JSON.parse(line))
-    assert.equal(sendLines[2].args[sendLines[2].args.indexOf('--chat') + 1], 'chat')
+    assert.equal(sendLines[2].args[sendLines[2].args.indexOf('--chat') + 1], 'new', '每轮本地自测使用独立模拟会话，不写入真实会话上下文')
 
     await worker.request('bridge.start')
     let state: any

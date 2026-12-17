@@ -17,6 +17,16 @@ export const MAX_DISCOVERY_OPTIONS = 500
 export const MAX_PREFIXES = 20
 export const RULE_KINDS = ['group', 'all-group', 'sender', 'all-direct', 'at-me']
 export const SESSION_MODES = ['continuous', 'single']
+export const MATCH_MODES = ['prefix', 'contains']
+export const AGGREGATION = {
+  lookbackMs: 60000,
+  lookbackMaxMessages: 5,
+  debounceMs: 10000,
+  maxWaitMs: 30000,
+  bareTriggerWaitMs: 120000,
+  bufferTtlMs: 120000,
+  maxBufferMessages: 12
+}
 export const AUTO_COOLDOWN_MAX_SECONDS = 86400
 export const AUTO_DAILY_LIMIT_MAX = 10000
 export const RECONNECT_DELAYS_MS = [3000, 10000, 30000, 60000]
@@ -26,12 +36,13 @@ export const AUTH_EXPIRY_WARNING_DAYS = 3
 export const REJECTION_REASON_LABELS = {
   'ai-tag': 'AI 回复标记（防循环）',
   whitelist: '不在发送人白名单',
-  prefix: '未匹配触发前缀',
+  prefix: '未匹配触发前缀/触发词',
   scope: '会话或发送人不在监听范围',
   type: '事件类型不匹配',
   invalid: '事件字段不完整',
   disabled: '规则已停用',
   duplicate: '重复消息，已去重',
+  resent: '与处理中或刚回复的任务重复，已忽略',
   'unknown-session': '该会话有待确认任务',
   'queue-full': '待处理任务已满',
   cooldown: '自动回复冷却中，已转为待审核',
@@ -61,7 +72,7 @@ export function parsePrefixes(value) {
 export const defaults = {
   profile: '', dwsPath: 'dws', orcaPath: 'orca', timeoutSeconds: 600, rules: [],
   notifyReview: true, notifyAlerts: true, autoStart: false,
-  autoCooldownSeconds: 0, autoDailyLimit: 0
+  autoCooldownSeconds: 0, autoDailyLimit: 0, autoAckReaction: true
 }
 
 export function parseIdList(value, maxItems = MAX_TARGETS) {
@@ -108,6 +119,7 @@ export function migrateLegacyConfig(input) {
         ...rule,
         kind,
         sessionMode: rule.sessionMode ?? 'continuous',
+        matchMode: rule.matchMode ?? 'prefix',
         replyPrompt: typeof rule.replyPrompt === 'string' ? rule.replyPrompt : ''
       }
     })
@@ -123,6 +135,7 @@ function normalizedRule(rule) {
     }
   }
   const sessionMode = rule.sessionMode ?? 'continuous'
+  const matchMode = rule.matchMode ?? 'prefix'
   const replyPrompt = rule.replyPrompt ?? ''
   if (typeof replyPrompt !== 'string' || replyPrompt.length > MAX_REPLY_PROMPT_CHARS || /\0/.test(replyPrompt)) {
     throw new Error(`回复要求不能超过 ${MAX_REPLY_PROMPT_CHARS} 字且不能含非法字符`)
@@ -130,7 +143,8 @@ function normalizedRule(rule) {
   if (typeof rule.enabled !== 'boolean' ||
       !RULE_KINDS.includes(rule.kind) ||
       !['review', 'auto'].includes(rule.mode) ||
-      !SESSION_MODES.includes(sessionMode)) {
+      !SESSION_MODES.includes(sessionMode) ||
+      !MATCH_MODES.includes(matchMode)) {
     throw new Error('规则类型错误')
   }
   const rawTargets = rule.targets !== undefined ? rule.targets : (rule.target ?? [])
@@ -153,7 +167,7 @@ function normalizedRule(rule) {
     id: rule.id, name: rule.name, enabled: rule.enabled, kind: rule.kind,
     targets, bot: rule.bot, prefix: rule.prefix,
     allowedSenders: allowedSenders.join(','), mode: rule.mode,
-    sessionMode, replyPrompt
+    sessionMode, matchMode, replyPrompt
   }
 }
 
@@ -185,7 +199,7 @@ export function validateConfig(input) {
   }
   if (!config.dwsPath || !config.orcaPath) throw new Error('请填写 CLI 路径')
   if (!Number.isInteger(config.timeoutSeconds) || config.timeoutSeconds < 30 || config.timeoutSeconds > 3600) throw new Error('超时需为 30–3600 秒')
-  for (const field of ['notifyReview', 'notifyAlerts', 'autoStart']) {
+  for (const field of ['notifyReview', 'notifyAlerts', 'autoStart', 'autoAckReaction']) {
     if (typeof config[field] !== 'boolean') throw new Error(`${field} 需为布尔值`)
   }
   if (!Number.isInteger(config.autoCooldownSeconds) || config.autoCooldownSeconds < 0 || config.autoCooldownSeconds > AUTO_COOLDOWN_MAX_SECONDS) {
@@ -220,6 +234,7 @@ export function validateConfig(input) {
     autoStart: config.autoStart,
     autoCooldownSeconds: config.autoCooldownSeconds,
     autoDailyLimit: config.autoDailyLimit,
+    autoAckReaction: config.autoAckReaction,
     rules,
     labels
   }
@@ -321,12 +336,20 @@ export function normalizeEvent(input) {
 }
 
 function matchSinglePrefix(trimmed, trigger) {
+  return matchSinglePrefixDetailed(trimmed, trigger)?.question ?? null
+}
+
+function matchSinglePrefixDetailed(trimmed, trigger) {
   if (trimmed.slice(0, trigger.length).toLowerCase() !== trigger.toLowerCase()) return null
   const rest = trimmed.slice(trigger.length)
-  if (!rest) return null
   if (/[A-Za-z0-9]$/.test(trigger) && /^[A-Za-z0-9]/.test(rest)) return null
   const question = rest.replace(/^[\s:：,，]+/, '').trim()
-  return question && question.length <= MAX_MESSAGE_CHARS ? question : null
+  if (!question) {
+    if (/^[\s:：,，.。!！?？~～]*$/.test(rest)) return { question: '', bare: true }
+    return null
+  }
+  if (question.length > MAX_MESSAGE_CHARS) return null
+  return { question, bare: false }
 }
 
 export function matchPrefix(content, prefix) {
@@ -346,11 +369,89 @@ export function matchPrefix(content, prefix) {
   return null
 }
 
-function matchAtMePrefix(content, prefix) {
-  if (typeof content !== 'string') return null
-  const trimmed = content.trimStart()
+export function maskMessageNoise(content) {
+  if (typeof content !== 'string') return ''
+  return content
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\[[^\]]*\]\((?:mediaId|media_id)=[^)]+\)/gi, ' ')
+}
+
+export function cleanMessageContent(content) {
+  if (typeof content !== 'string') return ''
+  return content
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\[([^\]]*)\]\((?:mediaId|media_id)=[^)]+\)/gi, (_, label) =>
+      /图片|截图|image|photo|screenshot/i.test(label) ? '[图片]' : '[附件]')
+    .trim()
+}
+
+function isAsciiWordChar(character) {
+  return typeof character === 'string' && character.length === 1 && /[A-Za-z0-9_]/.test(character)
+}
+
+export function findTriggerIndex(text, trigger) {
+  if (typeof text !== 'string' || typeof trigger !== 'string' || !trigger) return -1
+  const lower = text.toLowerCase()
+  const needle = trigger.toLowerCase()
+  let index = lower.indexOf(needle)
+  while (index >= 0) {
+    const before = index > 0 ? text[index - 1] : ''
+    const afterIndex = index + trigger.length
+    const after = afterIndex < text.length ? text[afterIndex] : ''
+    const startOk = !(isAsciiWordChar(trigger[0]) && before && isAsciiWordChar(before))
+    const endOk = !(isAsciiWordChar(trigger[trigger.length - 1]) && after && isAsciiWordChar(after))
+    if (startOk && endOk) return index
+    index = lower.indexOf(needle, index + 1)
+  }
+  return -1
+}
+
+function stripLeadingMentions(content) {
+  let text = content.trimStart()
+  for (let index = 0; index < 5; index += 1) {
+    const match = text.match(/^@[^\n]+?(?:\s{2,}|\n|\t)/) || text.match(/^@\S+\s+/)
+    if (!match) break
+    text = text.slice(match[0].length).trimStart()
+  }
+  return text
+}
+
+function stripTriggers(text, triggers) {
+  let output = text
+  for (const trigger of [...triggers].sort((a, b) => b.length - a.length)) {
+    for (let guard = 0; guard < 30; guard += 1) {
+      const index = findTriggerIndex(output, trigger)
+      if (index < 0) break
+      output = `${output.slice(0, index)} ${output.slice(index + trigger.length)}`
+    }
+  }
+  return output
+}
+
+export function isBareTrigger(content, prefix, matchMode = 'prefix') {
   const triggers = parsePrefixes(prefix)
-  if (!trimmed.startsWith('@') || !triggers.length) return null
+  if (!triggers.length) return false
+  if (typeof content !== 'string' || !content.trim()) return false
+  const trimmed = content.trimStart()
+  if (trimmed.startsWith(AI_REPLY_PREFIX)) return false
+  let text = cleanMessageContent(content)
+  text = stripLeadingMentions(text)
+  if (matchMode === 'prefix') {
+    // For prefix mode only the leading trigger counts; remaining text must be separator/punctuation only.
+    const ordered = [...triggers].sort((a, b) => b.length - a.length)
+    for (const trigger of ordered) {
+      const detailed = matchSinglePrefixDetailed(text, trigger)
+      if (detailed) return detailed.bare
+    }
+    return false
+  }
+  text = maskMessageNoise(text)
+  text = stripTriggers(text, triggers)
+  text = text.replace(/[\s:：,，.。!！?？~～\-—_、;；"'“”‘’()（）\[\]【】]+/g, '')
+  return !text
+}
+
+function matchAtMePrefixDetailed(trimmed, triggers) {
   const lower = trimmed.toLowerCase()
   const ordered = [...triggers].sort((a, b) => b.length - a.length)
   for (const trigger of ordered) {
@@ -359,7 +460,7 @@ function matchAtMePrefix(content, prefix) {
     while (index > 0) {
       const before = trimmed[index - 1]
       if (/\s/.test(before) || before === ':' || before === '：' || before === ',' || before === '，') {
-        const accepted = matchSinglePrefix(trimmed.slice(index), trigger)
+        const accepted = matchSinglePrefixDetailed(trimmed.slice(index), trigger)
         if (accepted) return accepted
       }
       index = lower.indexOf(needle, index + trigger.length)
@@ -368,10 +469,64 @@ function matchAtMePrefix(content, prefix) {
   return null
 }
 
+function matchAtMePrefix(content, prefix) {
+  if (typeof content !== 'string') return null
+  const trimmed = content.trimStart()
+  const triggers = parsePrefixes(prefix)
+  if (!trimmed.startsWith('@') || !triggers.length) return null
+  return matchAtMePrefixDetailed(trimmed, triggers)?.question ?? null
+}
+
+export function matchContent(rule, content) {
+  if (typeof content !== 'string') return { matched: false, question: '', bare: false }
+  const trimmed = content.trimStart()
+  if (!trimmed || trimmed.startsWith(AI_REPLY_PREFIX)) return { matched: false, question: '', bare: false }
+  const triggers = parsePrefixes(rule?.prefix)
+  const matchMode = rule?.matchMode === 'contains' ? 'contains' : 'prefix'
+  const clean = content.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+  const ordered = [...triggers].sort((a, b) => b.length - a.length)
+  if (rule?.kind === 'at-me' && !ordered.length) {
+    if (!clean) return { matched: false, question: '', bare: false }
+    return { matched: true, question: clean, bare: false }
+  }
+  if (!ordered.length) {
+    const question = trimmed.trim()
+    return question && question.length <= MAX_MESSAGE_CHARS
+      ? { matched: true, question, bare: false }
+      : { matched: false, question: '', bare: false }
+  }
+  if (matchMode === 'contains') {
+    const masked = maskMessageNoise(clean)
+    const hit = ordered.some(trigger => findTriggerIndex(masked, trigger) >= 0)
+    if (!hit) return { matched: false, question: '', bare: false }
+    const question = cleanMessageContent(content)
+    const safe = question.length <= MAX_MESSAGE_CHARS ? question : question.slice(0, MAX_MESSAGE_CHARS)
+    return { matched: true, question: safe, bare: isBareTrigger(content, rule.prefix, 'contains') }
+  }
+  let prefixResult = null
+  for (const trigger of ordered) {
+    const one = matchSinglePrefixDetailed(trimmed, trigger)
+    if (one) { prefixResult = one; break }
+  }
+  if (!prefixResult && rule?.kind === 'at-me' && trimmed.startsWith('@')) {
+    prefixResult = matchAtMePrefixDetailed(trimmed, ordered)
+  }
+  if (!prefixResult) return { matched: false, question: '', bare: false }
+  return { matched: true, question: prefixResult.question, bare: prefixResult.bare }
+}
+
 export function evaluateEvent(rule, event) {
-  if (!rule?.enabled) return { accepted: null, reason: 'disabled' }
+  if (!rule?.enabled) return { accepted: null, matched: false, reason: 'disabled' }
   event = normalizeEvent(event)
-  if (!event) return { accepted: null, reason: 'invalid' }
+  if (!event) return { accepted: null, matched: false, reason: 'invalid' }
+  for (const field of ['message_id', 'conversation_id', 'sender_open_dingtalk_id', 'content']) {
+    if (typeof event[field] !== 'string' || !event[field].trim()) return { accepted: null, matched: false, reason: 'invalid' }
+  }
+  const aiFlag = event.messageAiSendFlag
+  if (aiFlag === true || ['dws', 'true', '1'].includes(String(aiFlag ?? '').toLowerCase()) ||
+      event.content.trimStart().startsWith(AI_REPLY_PREFIX)) {
+    return { accepted: null, matched: false, reason: 'ai-tag' }
+  }
   const types = {
     group: ['user_im_message_receive_group', 'user_im_message_receive_group_all'],
     'all-group': ['user_im_message_receive_group', 'user_im_message_receive_group_all'],
@@ -379,33 +534,29 @@ export function evaluateEvent(rule, event) {
     'all-direct': ['user_im_message_receive_o2o', 'user_im_message_receive_o2o_all'],
     'at-me': ['user_im_message_receive_at']
   }
-  if (!types[rule.kind]?.includes(event.type)) return { accepted: null, reason: 'type' }
-  for (const field of ['message_id', 'conversation_id', 'sender_open_dingtalk_id', 'content']) {
-    if (typeof event[field] !== 'string' || !event[field].trim()) return { accepted: null, reason: 'invalid' }
-  }
-  const aiFlag = event.messageAiSendFlag
-  if (aiFlag === true || ['dws', 'true', '1'].includes(String(aiFlag ?? '').toLowerCase())) {
-    return { accepted: null, reason: 'ai-tag' }
-  }
+  if (!types[rule.kind]?.includes(event.type)) return { accepted: null, matched: false, reason: 'type' }
   const targets = ruleTargets(rule)
-  if (rule.kind === 'group' && (!targets.length || !targets.includes(event.conversation_id))) {
-    return { accepted: null, reason: 'scope' }
-  }
-  if (rule.kind === 'sender' && (!targets.length || !targets.includes(event.sender_open_dingtalk_id))) {
-    return { accepted: null, reason: 'scope' }
-  }
-  if (rule.kind === 'at-me' && targets.length && !targets.includes(event.conversation_id)) {
-    return { accepted: null, reason: 'scope' }
+  if (!event.simulated) {
+    if (rule.kind === 'group' && (!targets.length || !targets.includes(event.conversation_id))) {
+      return { accepted: null, matched: false, reason: 'scope' }
+    }
+    if (rule.kind === 'sender' && (!targets.length || !targets.includes(event.sender_open_dingtalk_id))) {
+      return { accepted: null, matched: false, reason: 'scope' }
+    }
+    if (rule.kind === 'at-me' && targets.length && !targets.includes(event.conversation_id)) {
+      return { accepted: null, matched: false, reason: 'scope' }
+    }
   }
   if (rule.kind !== 'sender') {
     const allow = ruleAllowedSenders(rule)
     if (allow.length && !allow.includes(event.sender_open_dingtalk_id)) {
-      return { accepted: null, reason: 'whitelist' }
+      return { accepted: null, matched: false, reason: 'whitelist' }
     }
   }
-  const accepted = matchPrefix(event.content, rule.prefix) ??
-    (rule.kind === 'at-me' ? matchAtMePrefix(event.content, rule.prefix) : null)
-  return accepted ? { accepted, reason: null } : { accepted: null, reason: 'prefix' }
+  const match = matchContent(rule, event.content)
+  return match.matched
+    ? { accepted: match.question, matched: true, bare: match.bare, reason: null }
+    : { accepted: null, matched: false, reason: 'prefix' }
 }
 
 export function acceptEvent(rule, event) {
@@ -424,7 +575,7 @@ export function buildSimulationEvent(rule, content) {
   let type
   if (rule.kind === 'group') {
     if (!targets.length) throw new Error('指定群聊规则尚未选择群')
-    conversation_id = targets[0]
+    conversation_id = `sim-group-${rule.id}`
     sender_open_dingtalk_id = allow[0] || `sim-sender-${rule.id}`
     type = 'user_im_message_receive_group'
   } else if (rule.kind === 'all-group') {
@@ -441,21 +592,22 @@ export function buildSimulationEvent(rule, content) {
     sender_open_dingtalk_id = allow[0] || `sim-sender-${rule.id}`
     type = 'user_im_message_receive_o2o_all'
   } else {
-    conversation_id = targets[0] || `sim-at-${rule.id}`
+    conversation_id = `sim-group-${rule.id}`
     sender_open_dingtalk_id = allow[0] || `sim-sender-${rule.id}`
     type = 'user_im_message_receive_at'
   }
   const trigger = parsePrefixes(rule.prefix)[0] ?? ''
-  const body = trigger && !matchPrefix(trimmed, rule.prefix) ? `${trigger} ${trimmed}` : trimmed
+  const body = trigger && !matchContent(rule, trimmed).matched ? `${trigger} ${trimmed}` : trimmed
   const event = {
     type,
     message_id: `sim_${Date.now()}_${randomUUID().slice(0, 8)}`,
     conversation_id,
     sender_open_dingtalk_id,
     sender: '模拟测试',
-    content: body
+    content: body,
+    simulated: true
   }
-  if (!acceptEvent(rule, event)) throw new Error('模拟消息不满足规则，请检查触发前缀和白名单')
+  if (!evaluateEvent(rule, event).matched) throw new Error('模拟消息不满足规则，请检查触发词和白名单')
   return event
 }
 
@@ -465,7 +617,315 @@ export function jobKey(profile, event) {
 }
 
 export function sessionKey(job) {
-  return createHash('sha256').update(JSON.stringify([job.profile, job.ruleId, job.bot, job.conversation, job.sender])).digest('hex')
+  const parts = [job.profile, job.ruleId, job.bot, job.conversation, job.sender]
+  if (job.simulated) parts.push('simulated')
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+}
+
+export function aggregationKey(profile, event) {
+  const normalized = normalizeEvent(event)
+  return JSON.stringify([profile ?? '', normalized?.conversation_id ?? '', normalized?.sender_open_dingtalk_id ?? ''])
+}
+
+export function collectLookbackMessages(buffer, current, limits = AGGREGATION) {
+  const result = []
+  if (!Array.isArray(buffer) || !current) return result
+  let anchorAt = current.at
+  for (let index = buffer.length - 1; index >= 0 && result.length < limits.lookbackMaxMessages; index -= 1) {
+    const item = buffer[index]
+    if (!item || item.messageId === current.messageId) continue
+    if (!(item.at <= current.at)) continue
+    if (current.at - item.at > limits.lookbackMs) break
+    if (anchorAt - item.at > limits.lookbackMs) break
+    result.unshift(item)
+    anchorAt = item.at
+  }
+  return result
+}
+
+export function isSubstantiveMessage(message, rule) {
+  if (!message) return false
+  if (Array.isArray(message.mediaRefs) && message.mediaRefs.length) return true
+  const content = typeof message.content === 'string' ? message.content : ''
+  if (!content.trim()) return false
+  const matchMode = rule?.matchMode === 'contains' ? 'contains' : 'prefix'
+  if (isBareTrigger(content, rule?.prefix ?? '', matchMode)) return false
+  const stripped = maskMessageNoise(cleanMessageContent(content)).replace(/[\s:：,，.。!！?？~～\-—_、;；"'“”‘’()（）\[\]【】]+/g, '')
+  return Boolean(stripped)
+}
+
+const DEDUP_PUNCT_RE = /[\s:：,，.。!！?？~～\-—_、;；"'“”‘’()（）\[\]【】]+/g
+
+function hasTriggerWithSubstantive(message, rule) {
+  if (!isSubstantiveMessage(message, rule)) return false
+  const content = typeof message?.content === 'string' ? message.content : ''
+  if (!content.trim()) return false
+  const hit = matchContent(rule, content)
+  return Boolean(hit.matched && !hit.bare)
+}
+
+function isHighInfoMessage(message, rule) {
+  if (!isSubstantiveMessage(message, rule)) return false
+  if (Array.isArray(message.mediaRefs) && message.mediaRefs.length) return true
+  if (extractMediaRefs(message).length) return true
+  const content = typeof message?.content === 'string' ? message.content : ''
+  const clean = maskMessageNoise(cleanMessageContent(content))
+  if (clean.trimStart().startsWith('[文件]')) return false
+  const withoutTriggers = stripTriggers(clean, parsePrefixes(rule?.prefix))
+  const stripped = withoutTriggers.replace(DEDUP_PUNCT_RE, '')
+  return stripped.length >= 6 && !/^\d+$/.test(stripped)
+}
+
+export function pickAnchorMessage(messages, rule) {
+  const list = Array.isArray(messages) ? messages : []
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    if (hasTriggerWithSubstantive(list[index], rule)) return list[index]
+  }
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    if (isHighInfoMessage(list[index], rule)) return list[index]
+  }
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    if (isSubstantiveMessage(list[index], rule)) return list[index]
+  }
+  return list[list.length - 1] ?? null
+}
+
+function normalizeDedupText(text, rule) {
+  if (typeof text !== 'string' || !text.trim()) return ''
+  let cleaned = cleanMessageContent(text)
+    .replace(/用户在约\s*\d+\s*秒内连续发送了\s*\d+\s*条消息（按时间顺序）：/g, ' ')
+    .replace(/\[消息\s*\d+(?:\s*·\s*[^\]]+)?\]/g, ' ')
+    .replace(/\[(图片|附件)\]/g, ' ')
+  cleaned = stripTriggers(cleaned, parsePrefixes(rule?.prefix))
+  return cleaned.replace(DEDUP_PUNCT_RE, '').toLowerCase()
+}
+
+export function isDuplicateResend(candidate, existingJobs, rule, now = Date.now(), windowMs = 120000) {
+  if (!candidate || !Array.isArray(existingJobs) || !existingJobs.length) return false
+  const candText = normalizeDedupText(candidate.question, rule)
+  const candMedia = new Set((candidate.mediaRefs || []).map(item => item?.mediaId).filter(Boolean))
+  const textSubstantial = candText.length >= 6 && !/^\d+$/.test(candText)
+  if (!textSubstantial && !candMedia.size) return false
+  for (const job of existingJobs) {
+    if (!job || job.simulated) continue
+    if (job.profile !== candidate.profile ||
+        job.conversation !== candidate.conversation ||
+        job.sender !== candidate.sender) continue
+    const active = job.status === 'queued' || job.status === 'working'
+    let recent = false
+    if (!active && (job.status === 'review' || job.status === 'sent')) {
+      const created = Date.parse(job.createdAt)
+      if (Number.isFinite(created) && now - created >= 0 && now - created <= windowMs) recent = true
+    }
+    if (!active && !recent) continue
+    const existMedia = new Set((job.mediaRefs || []).map(item => item?.mediaId).filter(Boolean))
+    const mediaSubset = [...candMedia].every(id => existMedia.has(id))
+    if (!mediaSubset) continue
+    const existText = normalizeDedupText(job.question, rule)
+    if (candMedia.size > 0 && existMedia.size > 0) {
+      if (!candText || (existText && existText.includes(candText))) return true
+    } else if (textSubstantial && existText && existText.includes(candText)) {
+      return true
+    }
+  }
+  return false
+}
+
+function clampText(text, maxChars) {
+  const value = typeof text === 'string' ? text : ''
+  return value.length <= maxChars ? value : `${value.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
+export function formatCombinedQuestion(messages, options = {}) {
+  const list = Array.isArray(messages) ? messages : []
+  if (!list.length) return ''
+  const maxChars = options.maxChars ?? MAX_MESSAGE_CHARS
+  if (list.length === 1) {
+    const only = list[0]
+    const text = (typeof options.singleQuestion === 'string' && options.singleQuestion)
+      ? options.singleQuestion
+      : (only.question || only.display || only.content || '')
+    return clampText(text, maxChars)
+  }
+  const firstAt = Number.isFinite(list[0].at) ? list[0].at : null
+  const lastAt = Number.isFinite(list[list.length - 1].at) ? list[list.length - 1].at : null
+  const span = firstAt !== null && lastAt !== null ? Math.max(0, Math.round((lastAt - firstAt) / 1000)) : 0
+  const lines = [`用户在约 ${span} 秒内连续发送了 ${list.length} 条消息（按时间顺序）：`]
+  list.forEach((message, index) => {
+    const time = Number.isFinite(message.at)
+      ? new Date(message.at).toLocaleTimeString('zh-CN', { hour12: false })
+      : ''
+    const body = message.display || message.question || message.content || ''
+    lines.push(`[消息 ${index + 1}${time ? ` · ${time}` : ''}]`, body)
+  })
+  return clampText(lines.join('\n'), maxChars)
+}
+
+export function extractMediaRefs(input) {
+  if (!input || typeof input !== 'object') return []
+  const messageId = input.message_id || input.messageId || ''
+  const conversationId = input.conversation_id || input.conversationId || ''
+  const refs = []
+  const seen = new Set()
+  const add = (mediaId, label = '') => {
+    if (typeof mediaId !== 'string') return
+    const id = mediaId.trim()
+    if (!id || id.length > 2048 || seen.has(id)) return
+    if (label && !/图片|截图|image|photo|screenshot/i.test(label)) return
+    seen.add(id)
+    refs.push({ mediaId: id, messageId, conversationId, ...(label ? { label } : {}) })
+  }
+  if (typeof input.content === 'string') {
+    const re = /\[([^\]]*)\]\((?:mediaId|media_id)=([^)]+)\)/gi
+    let match
+    while ((match = re.exec(input.content))) add(match[2], match[1] || '图片')
+  }
+  for (const key of ['mediaId', 'media_id']) if (typeof input[key] === 'string') add(input[key], 'image')
+  if (Array.isArray(input.attachments)) {
+    for (const item of input.attachments) {
+      if (!item || typeof item !== 'object') continue
+      const label = typeof item.name === 'string' ? item.name : ''
+      const mediaId = item.mediaId || item.media_id || item.resourceId
+      if (typeof mediaId === 'string') add(mediaId, label || 'image')
+    }
+  }
+  return refs
+}
+
+function transcriptEntryKey(entry) {
+  if (!entry || typeof entry !== 'object') return ''
+  try {
+    return createHash('sha256').update(JSON.stringify(entry)).digest('hex')
+  } catch {
+    return ''
+  }
+}
+
+function lastAssistantEntryText(entries) {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (entry?.kind === 'message' && entry.role === 'assistant' && typeof entry.text === 'string' && entry.text.trim()) {
+      return entry.text
+    }
+  }
+  return ''
+}
+
+export function transcriptBaseline(transcript) {
+  if (!transcript || typeof transcript !== 'object') return null
+  const entries = Array.isArray(transcript.entries) ? transcript.entries : []
+  const last = entries[entries.length - 1]
+  return {
+    entryCount: entries.length,
+    limited: transcript.limited === true,
+    lastEntryKey: last ? transcriptEntryKey(last) : '',
+    lastAssistantText: lastAssistantEntryText(entries),
+    userCount: entries.filter(entry => entry?.kind === 'message' && entry.role === 'user').length
+  }
+}
+
+export function analyzeTranscript(transcript, requestId, baseline = null) {
+  const result = { answer: null, failure: null, manual: false, fallback: false }
+  if (!transcript || typeof transcript !== 'object' || typeof requestId !== 'string' || !requestId) return result
+  const entries = Array.isArray(transcript.entries) ? transcript.entries : []
+  const done = transcript.state === 'done'
+  let start = -1
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]
+    if (entry?.kind === 'message' && entry.role === 'user' &&
+        typeof entry.text === 'string' && entry.text.includes(requestId)) start = index
+  }
+  if (start >= 0) {
+    let answer = null
+    let failure = null
+    for (let index = start + 1; index < entries.length; index += 1) {
+      const entry = entries[index]
+      if (entry?.kind === 'message' && entry.role === 'user') {
+        result.manual = true
+        continue
+      }
+      if (entry?.kind === 'error' && typeof entry.text === 'string' && entry.text.trim()) {
+        failure = entry.text.trim()
+        break
+      }
+      if (entry?.kind === 'message' && entry.role === 'assistant' &&
+          typeof entry.text === 'string' && entry.text.trim()) answer = entry.text
+    }
+    if (done) {
+      result.answer = answer
+      result.failure = failure
+    }
+    return result
+  }
+  if (!baseline) return result
+  let startIndex = entries.length
+  if (baseline.entryCount === 0) {
+    startIndex = 0
+  } else if (baseline.lastEntryKey) {
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      if (transcriptEntryKey(entries[index]) === baseline.lastEntryKey) {
+        startIndex = index + 1
+        break
+      }
+    }
+  }
+  const markerFound = startIndex < entries.length
+  const tail = markerFound ? entries.slice(startIndex) : entries
+  if (markerFound) {
+    const userEntries = tail.filter(entry => entry?.kind === 'message' && entry.role === 'user')
+    if (userEntries.length > 1) result.manual = true
+  } else if (typeof baseline.userCount === 'number') {
+    const totalUsers = entries.filter(entry => entry?.kind === 'message' && entry.role === 'user').length
+    if (totalUsers > baseline.userCount + 1) result.manual = true
+  }
+  if (!done) return result
+  for (const entry of tail) {
+    if (entry?.kind === 'error' && typeof entry.text === 'string' && entry.text.trim()) {
+      result.failure = entry.text.trim()
+      return result
+    }
+  }
+  let answer = null
+  for (const entry of tail) {
+    if (entry?.kind === 'message' && entry.role === 'assistant' &&
+        typeof entry.text === 'string' && entry.text.trim()) answer = entry.text
+  }
+  if (answer) {
+    result.answer = answer
+    result.fallback = true
+    return result
+  }
+  if (transcript.limited === true) {
+    const lastAssistant = lastAssistantEntryText(entries)
+    if (lastAssistant && lastAssistant !== baseline.lastAssistantText) {
+      result.answer = lastAssistant
+      result.fallback = true
+    }
+  }
+  return result
+}
+
+export function sessionIsBusy(result) {
+  if (!result || typeof result !== 'object') return false
+  const seen = new Set()
+  const stack = [result]
+  const busyStates = new Set(['working', 'running', 'busy', 'streaming', 'thinking', 'in_progress', 'active'])
+  while (stack.length) {
+    const value = stack.pop()
+    if (!value || typeof value !== 'object' || seen.has(value)) continue
+    seen.add(value)
+    for (const [key, item] of Object.entries(value)) {
+      if (typeof item === 'string') {
+        if (['state', 'status', 'runState', 'turnState', 'agentState'].includes(key) &&
+            busyStates.has(item.toLowerCase())) return true
+      } else if (typeof item === 'boolean') {
+        if (['working', 'busy', 'running'].includes(key) && item) return true
+      } else if (item && typeof item === 'object') {
+        stack.push(item)
+      }
+    }
+  }
+  return false
 }
 
 export function findAnswer(messages, requestId, chat) {
@@ -531,6 +991,12 @@ export function replyArgs(job) {
     '--message-id', job.message,
     '--content', '-', '--body-stdin', '--ai-tag=true', '--wait-delivery',
     '--idempotency-key', job.id, '--yes', '--format', 'json']
+}
+
+export function ackReactionArgs(config, conversationId, messageId, emoji = '收到') {
+  return ['--profile', config.profile, 'chat', '+messages-add-emoji',
+    '--conversation-id', conversationId, '--msg-id', messageId,
+    '--emoji', emoji, '--yes', '--format', 'json']
 }
 
 function isExecutable(path, platform = process.platform) {
@@ -599,13 +1065,20 @@ function extractCliError(envelope) {
   return ''
 }
 
-function runJson(binary, args, input = '', signal) {
+function runJson(binary, args, input = '', signal, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(resolveExecutable(binary), args, { shell: false, stdio: ['pipe', 'pipe', 'pipe'], signal })
+    const timeoutMs = Number.isInteger(options?.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 65000
+    const child = spawn(resolveExecutable(binary), args, {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      signal,
+      ...(options?.cwd ? { cwd: options.cwd } : {})
+    })
     let stdout = ''
     let stderr = ''
     let size = 0
-    const timer = setTimeout(() => child.kill('SIGTERM'), 65000)
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM') }, timeoutMs)
     child.stdout.on('data', chunk => {
       size += chunk.length
       if (size > 4 * 1024 * 1024) child.kill('SIGTERM')
@@ -623,6 +1096,10 @@ function runJson(binary, args, input = '', signal) {
     })
     child.on('close', code => {
       clearTimeout(timer)
+      if (timedOut) {
+        reject(new Error(`CLI 超时（${Math.round(timeoutMs / 1000)} 秒）`))
+        return
+      }
       let envelope = null
       try { envelope = JSON.parse(stdout) } catch {}
       if (code === 0 && envelope && envelope.ok !== false && envelope.success !== false && !envelope.error) {

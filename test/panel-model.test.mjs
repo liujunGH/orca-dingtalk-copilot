@@ -86,6 +86,8 @@ test('validateRuleDraft reports inline issues for enabled rules', () => {
   assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: Array.from({ length: 21 }, (_, i) => `#p${i}`).join(',') }).some(issue => issue.includes('最多 20')))
   assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '【AI助手回复，非本人】' }).some(issue => issue.includes('AI 回复标记')))
   assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '#ai', replyPrompt: 'a'.repeat(1001) }).some(issue => issue.includes('1000')))
+  assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: 'bug', matchMode: 'bad' }).some(issue => issue.includes('匹配方式')))
+  assert.deepEqual(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: 'bug', matchMode: 'contains' }), [])
 })
 
 test('profileWarning picks auth warnings for the active profile', () => {

@@ -87,6 +87,9 @@ export function validateRuleDraft(rule) {
   if (String(rule.replyPrompt || '').length > MAX_REPLY_PROMPT_CHARS) {
     issues.push(`回复要求不能超过 ${MAX_REPLY_PROMPT_CHARS} 字。`)
   }
+  if (rule.matchMode !== undefined && !['prefix', 'contains'].includes(rule.matchMode)) {
+    issues.push('触发词匹配方式无效。')
+  }
   return issues
 }
 

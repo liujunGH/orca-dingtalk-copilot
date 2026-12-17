@@ -5,7 +5,11 @@ import {
   unwrapEvent, normalizeEvent, acceptEvent, matchPrefix, buildSimulationEvent, sessionKey, jobKey,
   replyArgs, findAnswer, findTranscriptAnswer, findTranscriptFailure, deliveryConfirmed, normalizeProfiles, normalizeBots,
   normalizeGroups, mergeGroupOptions, normalizePeople, parseIdList, parsePrefixes, MAX_PREFIXES,
-  evaluateEvent, profileAuthState, reconnectDelayMs, RECONNECT_DELAYS_MS, MAX_RECONNECT_FAILURES
+  evaluateEvent, profileAuthState, reconnectDelayMs, RECONNECT_DELAYS_MS, MAX_RECONNECT_FAILURES,
+  matchContent, isBareTrigger, AGGREGATION, aggregationKey, collectLookbackMessages,
+  formatCombinedQuestion, pickAnchorMessage, isSubstantiveMessage, extractMediaRefs,
+  isDuplicateResend, ackReactionArgs,
+  analyzeTranscript, transcriptBaseline, sessionIsBusy
 } from '../src/core.mjs'
 
 const rule = {
@@ -45,6 +49,10 @@ test('configuration migrates legacy targets and validates explicit scopes', () =
   assert.equal(validateConfig({ ...base, rules: [{ ...rule, kind: 'at-me', targets: [], prefix: '' }] }).rules[0].prefix, '')
   assert.deepEqual(validateConfig({ ...base, rules: [{ ...rule, kind: 'sender', targets: ['alice'], allowedSenders: 'ignored' }] }).rules[0].allowedSenders, '')
   assert.equal(validateConfig({ ...base, rules: [{ ...rule, sessionMode: 'single', replyPrompt: '只给结论' }] }).rules[0].replyPrompt, '只给结论')
+  assert.equal(validateConfig(base).rules[0].matchMode, 'prefix')
+  assert.equal(validateConfig({ ...base, rules: [{ ...rule, matchMode: 'contains' }] }).rules[0].matchMode, 'contains')
+  assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, matchMode: 'other' }] }))
+  assert.equal(migrateLegacyConfig(base).rules[0].matchMode, 'prefix')
 
   assert.throws(() => validateConfig({ ...base, profile: '' }))
   assert.throws(() => validateConfig({ ...base, rules: [rule, rule] }))
@@ -252,9 +260,10 @@ test('scopes create listeners per target and share identical scopes', () => {
 test('simulation events cover all explicit scopes and never bypass validation', () => {
   const groupEvent = buildSimulationEvent({ ...rule, targets: ['cid', 'cid2'], allowedSenders: 'alice' }, 'hello')
   assert.equal(groupEvent.type, 'user_im_message_receive_group')
-  assert.equal(groupEvent.conversation_id, 'cid')
+  assert.equal(groupEvent.conversation_id, 'sim-group-one')
   assert.equal(groupEvent.sender_open_dingtalk_id, 'alice')
   assert.equal(groupEvent.content, '#ai hello')
+  assert.equal(groupEvent.simulated, true)
   assert.equal(acceptEvent(rule, groupEvent), 'hello')
 
   const prefixed = buildSimulationEvent(rule, '#ai already prefixed')
@@ -275,7 +284,7 @@ test('simulation events cover all explicit scopes and never bypass validation', 
 
   const atMe = buildSimulationEvent({ ...rule, kind: 'at-me', targets: ['cid'], prefix: '', allowedSenders: '' }, 'hello')
   assert.equal(atMe.type, 'user_im_message_receive_at')
-  assert.equal(atMe.conversation_id, 'cid')
+  assert.equal(atMe.conversation_id, 'sim-group-one')
   assert.equal(acceptEvent({ ...rule, kind: 'at-me', targets: ['cid'], prefix: '', allowedSenders: '' }, atMe), 'hello')
   assert.throws(() => buildSimulationEvent({ ...rule, enabled: false }, 'hello'))
 })
@@ -286,6 +295,146 @@ test('dedup is account scoped and sessions isolate users, bots and groups', () =
   for (const patch of [{ sender: 'bob' }, { conversation: 'different' }, { bot: 'Other' }, { profile: 'b' }, { ruleId: 'two' }]) {
     assert.notEqual(sessionKey(job), sessionKey({ ...job, ...patch }))
   }
+  assert.notEqual(sessionKey(job), sessionKey({ ...job, simulated: true }))
+})
+
+test('contains matching works across all scopes, keeps full text and avoids partial word hits', () => {
+  const contains = { ...rule, matchMode: 'contains', prefix: 'bug, 看下, 问题, DHRVI-' }
+  assert.equal(matchContent(contains, '请帮看下这个问题').matched, true)
+  assert.equal(matchContent(contains, '请帮看下这个问题').question, '请帮看下这个问题')
+  assert.equal(matchContent(contains, '请帮看下这个问题').bare, false)
+  assert.equal(matchContent(contains, 'debug 一下').matched, false)
+  assert.equal(matchContent(contains, 'bug111').matched, false)
+  assert.equal(matchContent(contains, '这是 DHRVI-2056 的截图').matched, true)
+  assert.equal(matchContent(contains, 'BUG 什么意思').matched, true)
+  assert.equal(matchContent(contains, '[图片消息](mediaId=@abc) 看下').question, '[图片] 看下')
+  assert.equal(matchContent(contains, '[图片消息](mediaId=@abc) 看下').matched, true)
+  const bare = matchContent(contains, '看下')
+  assert.equal(bare.matched, true)
+  assert.equal(bare.bare, true)
+  assert.equal(isBareTrigger('bug', contains.prefix, 'contains'), true)
+  assert.equal(isBareTrigger('[图片消息](mediaId=@abc) bug', contains.prefix, 'contains'), false)
+  assert.equal(isBareTrigger('bug 详细报错', contains.prefix, 'contains'), false)
+  const prefixBare = evaluateEvent({ ...rule, prefix: '#ai ' }, { ...event, content: '#ai' })
+  assert.equal(prefixBare.matched, true)
+  assert.equal(prefixBare.bare, true)
+  const groupContains = { ...contains, kind: 'all-group', targets: [], allowedSenders: '' }
+  assert.equal(evaluateEvent(groupContains, {
+    ...event, type: 'user_im_message_receive_group_all', content: '大家帮忙看下这个报错'
+  }).matched, true)
+  const directContains = { ...contains, kind: 'all-direct', targets: [], allowedSenders: 'alice' }
+  assert.equal(evaluateEvent(directContains, {
+    ...event, type: 'user_im_message_receive_o2o_all', content: '这里有个问题'
+  }).matched, true)
+  const atMeContains = { ...contains, kind: 'at-me', targets: [], prefix: '看下, bug', allowedSenders: '' }
+  assert.equal(evaluateEvent(atMeContains, {
+    ...event, type: 'user_im_message_receive_at', content: '@Alice 帮我看下'
+  }).matched, true)
+})
+
+test('ai replies are rejected as ai-tag before whitelist and scope checks', () => {
+  const allDirect = { ...rule, kind: 'all-direct', targets: [], allowedSenders: 'alice' }
+  const aiEvent = { ...event, content: '【AI助手回复，非本人】\n#ai hello', sender_open_dingtalk_id: 'eve' }
+  assert.equal(evaluateEvent(allDirect, aiEvent).reason, 'ai-tag')
+})
+
+test('aggregation lookback, combined formatting and anchor selection', () => {
+  const now = 1_000_000
+  const msgs = [1, 2, 3, 4, 5, 6, 7].map((n) => ({
+    messageId: `m${n}`, content: n === 7 ? '看下' : `第${n}条`, at: now + n * 1000
+  }))
+  const current = { messageId: 'm7', content: '看下', at: now + 7000 }
+  const lookback = collectLookbackMessages(msgs.slice(0, 6), current)
+  assert.equal(lookback.length, AGGREGATION.lookbackMaxMessages)
+  assert.deepEqual(lookback.map(item => item.messageId), ['m2', 'm3', 'm4', 'm5', 'm6'])
+  const old = collectLookbackMessages([{ messageId: 'old', content: '旧消息', at: now - 61000 }], { messageId: 'm7', content: '看下', at: now })
+  assert.deepEqual(old, [])
+
+  const containsRule = { ...rule, matchMode: 'contains', prefix: '看下, bug' }
+  const combined = [
+    { messageId: 'a', content: '[图片消息](mediaId=@abc)', at: now, display: '[图片]' },
+    { messageId: 'b', content: '看下', at: now + 1000, display: '看下' }
+  ]
+  assert.equal(isSubstantiveMessage(combined[0], containsRule), true)
+  assert.equal(isSubstantiveMessage(combined[1], containsRule), false)
+  assert.equal(pickAnchorMessage(combined, containsRule).messageId, 'a')
+
+  const multiLowHigh = [
+    { messageId: 'm-img', content: '[图片消息](mediaId=@shot1)实际一条都没有导入成功，提示导入成功了2条', at: now, mediaRefs: [{ mediaId: '@shot1' }] },
+    { messageId: 'm-file', content: '[文件] 模板下载.xlsx fileId: abc', at: now + 1000, mediaRefs: [] },
+    { messageId: 'm-num', content: '1668', at: now + 2000, mediaRefs: [] },
+    { messageId: 'm-bare', content: 'bug', at: now + 3000, mediaRefs: [] }
+  ]
+  assert.equal(pickAnchorMessage(multiLowHigh, containsRule).messageId, 'm-img')
+
+  const imgThenLongText = [
+    { messageId: 'm-img', content: '[图片消息](mediaId=@shot1)', at: now, mediaRefs: [{ mediaId: '@shot1' }] },
+    { messageId: 'm-text', content: '点击下载一直报500错误', at: now + 1000, mediaRefs: [] },
+    { messageId: 'm-bare', content: '看下', at: now + 2000, mediaRefs: [] }
+  ]
+  assert.equal(pickAnchorMessage(imgThenLongText, containsRule).messageId, 'm-text')
+
+  const triggerBeatsUntriggered = [
+    { messageId: 'msg-cid', content: '#ai hello', at: now, mediaRefs: [] },
+    { messageId: 'msg-alice-prefix', content: '#aihello', at: now + 100, mediaRefs: [] }
+  ]
+  assert.equal(pickAnchorMessage(triggerBeatsUntriggered, rule).messageId, 'msg-cid')
+  const formatted = formatCombinedQuestion(combined.map(m => ({ ...m, content: m.display })))
+  assert.match(formatted, /连续发送了 2 条消息/)
+  assert.match(formatted, /\[消息 1/)
+  assert.match(formatted, /\[图片\]/)
+  assert.match(formatted, /看下/)
+  assert.equal(formatCombinedQuestion([{ content: 'x' }], { singleQuestion: 'hello' }), 'hello')
+  assert.equal(aggregationKey('p', { conversation_id: 'c', sender_open_dingtalk_id: 's' }),
+    aggregationKey('p', { conversationId: 'c', senderOpenDingTalkId: 's' }))
+})
+
+test('media refs extract image markers and skip non-image attachments', () => {
+  const refs = extractMediaRefs({
+    message_id: 'm1', conversation_id: 'c1',
+    content: '[图片消息](mediaId=@lQLP1)[图片](mediaId=@img2)[文件](mediaId=@file3)'
+  })
+  assert.deepEqual(refs.map(ref => ref.mediaId), ['@lQLP1', '@img2'])
+  assert.equal(refs[0].messageId, 'm1')
+  assert.equal(refs[0].conversationId, 'c1')
+})
+
+test('transcript analysis handles limited windows, fallback snapshots and manual interjections', () => {
+  const pre = { state: 'done', limited: false, entries: [
+    { kind: 'message', role: 'user', text: 'old request' },
+    { kind: 'message', role: 'assistant', text: 'old answer' }
+  ] }
+  const baseline = transcriptBaseline(pre)
+  const limited = { state: 'done', limited: true, entries: [
+    { kind: 'message', role: 'user', text: 'new prompt msg_req' },
+    { kind: 'message', role: 'assistant', text: 'new answer' }
+  ] }
+  assert.equal(analyzeTranscript(limited, 'msg_req', baseline).answer, 'new answer')
+  assert.equal(analyzeTranscript(limited, 'msg_req', baseline).fallback, false)
+
+  const rotated = { state: 'done', limited: true, entries: [
+    { kind: 'message', role: 'assistant', text: 'old answer' },
+    { kind: 'tool', name: 'shell', state: 'done' },
+    { kind: 'message', role: 'assistant', text: 'rotated answer' }
+  ] }
+  const rotatedResult = analyzeTranscript(rotated, 'msg_req', baseline)
+  assert.equal(rotatedResult.answer, 'rotated answer')
+  assert.equal(rotatedResult.fallback, true)
+
+  const working = { state: 'working', entries: [{ kind: 'message', role: 'user', text: 'new prompt msg_req' }] }
+  assert.equal(analyzeTranscript(working, 'msg_req', baseline).answer, null)
+
+  const manual = { state: 'done', entries: [
+    { kind: 'message', role: 'user', text: 'new prompt msg_req' },
+    { kind: 'message', role: 'user', text: '手动插话' },
+    { kind: 'message', role: 'assistant', text: 'answer' }
+  ] }
+  const manualResult = analyzeTranscript(manual, 'msg_req', baseline)
+  assert.equal(manualResult.manual, true)
+  assert.equal(manualResult.answer, 'answer')
+  assert.equal(sessionIsBusy({ state: 'working' }), true)
+  assert.equal(sessionIsBusy({ state: 'done' }), false)
+  assert.equal(sessionIsBusy({ nested: { working: true } }), true)
 })
 
 test('answers must match both request and exact chat', () => {
@@ -422,3 +571,58 @@ test('conversation name discovery includes direct chats without adding them to g
   assert.deepEqual(normalizeConversationNames(result), [{ id: 'direct', name: 'Alice' }, { id: 'group', name: 'Team' }])
   assert.deepEqual(normalizeGroups(result).map(item => item.id), ['group'])
 })
+
+test('duplicate resend detection catches active/recent resends without blocking new info or cancelled jobs', () => {
+  const now = 2_000_000
+  const r = { ...rule, matchMode: 'contains', prefix: 'bug, 看下' }
+  const existing = [{
+    profile: 'corp:user', conversation: 'cid', sender: 'alice', status: 'working',
+    createdAt: new Date(now - 30_000).toISOString(),
+    question: '用户在约 48 秒内连续发送了 4 条消息（按时间顺序）：\n[消息 1 · 16:28:00]\n[图片]实际一条都没有导入成功，提示导入成功了2条\n[消息 2 · 16:28:16]\n1668\n[消息 3 · 16:28:48]\nbug',
+    mediaRefs: [{ mediaId: '@img1' }]
+  }]
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: '[图片]bug实际一条都没有导入成功，提示导入成功了2条',
+    mediaRefs: [{ mediaId: '@img1' }]
+  }, existing, r, now), true)
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: '[图片]bug实际一条都没有导入成功，提示导入成功了2条',
+    mediaRefs: [{ mediaId: '@img1' }, { mediaId: '@img2' }]
+  }, existing, r, now), false, '附带新截图不算重复')
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: '看下 另一个导出页面报错',
+    mediaRefs: []
+  }, existing, r, now), false, '新问题不算重复')
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: '1668',
+    mediaRefs: []
+  }, existing, r, now), false, '过短消息不触发文本重复拦截')
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: '实际一条都没有导入成功，提示导入成功了2条',
+    mediaRefs: [{ mediaId: '@img1' }]
+  }, [{ ...existing[0], status: 'cancelled' }], r, now), false, '已取消任务允许重发')
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: '实际一条都没有导入成功，提示导入成功了2条',
+    mediaRefs: [{ mediaId: '@img1' }]
+  }, [{ ...existing[0], status: 'sent', createdAt: new Date(now - 180_000).toISOString() }], r, now), false, '超过窗口允许重发')
+})
+
+test('autoAckReaction config defaults to true, validates boolean and builds DWS args', () => {
+  const validated = validateConfig({ ...defaults, profile: 'corp:user', rules: [rule] })
+  assert.equal(validated.autoAckReaction, true)
+  assert.equal(validateConfig({ ...defaults, profile: 'corp:user', autoAckReaction: false, rules: [rule] }).autoAckReaction, false)
+  assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', autoAckReaction: 'yes', rules: [rule] }))
+  const args = ackReactionArgs({ profile: 'corp:user' }, 'cid-1', 'msg-1')
+  assert.deepEqual(args, [
+    '--profile', 'corp:user', 'chat', '+messages-add-emoji',
+    '--conversation-id', 'cid-1', '--msg-id', 'msg-1',
+    '--emoji', '收到', '--yes', '--format', 'json'
+  ])
+})
+
