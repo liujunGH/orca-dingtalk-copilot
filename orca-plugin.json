@@ -3,9 +3,41 @@
   "manifestVersion": 2,
   "id": "dingtalk-personal-copilot",
   "name": "钉钉个人副驾驶",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DingTalk Personal Copilot for Orca: route selected DingTalk personal IM messages to local Orca Bots and send reviewed or auto replies as yourself.",
   "license": "MIT",
+  "author": {
+    "name": "wds980312",
+    "url": "https://github.com/wds980312"
+  },
+  "repository": "https://github.com/wds980312/orca-dingtalk-copilot",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.jpg",
+    "alt": "钉钉个人副驾驶封面：左侧为插件标题与功能要点，右侧为消息审核面板预览"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshots/01-review.png",
+      "alt": "消息面板：钉钉消息聚合后由 Bot 起草回复，进入待审核状态",
+      "caption": "消息聚合与人工审核"
+    },
+    {
+      "path": "assets/screenshots/02-rules.png",
+      "alt": "规则列表：多条监听规则按优先级排列，可拖拽调整顺序",
+      "caption": "多范围监听规则"
+    },
+    {
+      "path": "assets/screenshots/03-rule-detail.png",
+      "alt": "规则详情：群聊选择器、触发前缀、回复方式与本地自测",
+      "caption": "规则详情与一体化选择器"
+    },
+    {
+      "path": "assets/screenshots/04-settings.png",
+      "alt": "设置面板：钉钉账号、通知开关、自动回复保护与诊断日志",
+      "caption": "设置与自动回复保护"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.311"
   },
