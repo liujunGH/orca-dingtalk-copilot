@@ -1,15 +1,19 @@
 export type RuleKind = 'group' | 'all-group' | 'sender' | 'all-direct' | 'at-me'
 export type SessionMode = 'continuous' | 'single'
+export type MatchMode = 'prefix' | 'contains'
 export type Rule = {
   id: string; name: string; enabled: boolean; kind: RuleKind
   targets: string[]; bot: string; prefix: string; allowedSenders: string
-  mode: 'review' | 'auto'; sessionMode: SessionMode; replyPrompt: string
+  mode: 'review' | 'auto'; sessionMode: SessionMode; matchMode: MatchMode; replyPrompt: string
+}
+export type MediaRef = {
+  mediaId: string; messageId: string; conversationId: string; label?: string
 }
 export type Config = {
   profile: string; dwsPath: string; orcaPath: string
   timeoutSeconds: number; rules: Rule[]; labels?: Record<string, string>
   notifyReview?: boolean; notifyAlerts?: boolean; autoStart?: boolean
-  autoCooldownSeconds?: number; autoDailyLimit?: number
+  autoCooldownSeconds?: number; autoDailyLimit?: number; autoAckReaction?: boolean
 }
 export type Job = {
   id: string; ruleId: string; ruleName: string; bot: string; profile: string
@@ -18,6 +22,9 @@ export type Job = {
   simulated?: boolean; senderName?: string; conversationName?: string; hasSession?: boolean
   sessionChat?: string; error?: string; errorStage?: string
   auto?: boolean; autoHeld?: 'cooldown' | 'daily-limit'
+  sourceMessageIds?: string[]; mediaRefs?: MediaRef[]
+  mediaFiles?: string[]; mediaErrors?: string[]
+  requestId?: string; manualInterjection?: boolean; reviewNote?: string
 }
 export type JobCounts = {
   review: number; unknown: number; active: number; total: number
@@ -36,6 +43,7 @@ export type ProfileOption = {
 export type DiagnosticEntry = {
   at: string; conversation: string; sender?: string; senderName?: string
   conversationName?: string; ruleName?: string; reason: string; preview?: string
+  messageId?: string
 }
 export type InspectResult = {
   profiles: ProfileOption[]
@@ -72,6 +80,7 @@ declare module 'orca' {
     'bridge.rejectAll': { input: { status?: 'review' }; output: Snapshot }
     'bridge.cancelJob': { input: { id: string }; output: Snapshot }
     'bridge.retryJob': { input: { id: string }; output: Snapshot }
+    'bridge.syncResult': { input: { id: string }; output: Snapshot }
     'bridge.openChat': { input: { jobId: string }; output: Snapshot }
     'bridge.clearHistory': { input?: { confirm?: boolean }; output: Snapshot }
     'bridge.resetSession': { input: { jobId?: string; all?: boolean }; output: Snapshot }

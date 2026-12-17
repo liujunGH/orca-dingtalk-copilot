@@ -6,6 +6,17 @@ import {
 const api = window.orca.plugin
 const $ = selector => document.querySelector(selector)
 const scope = { group: '指定群聊', 'all-group': '全部群聊', sender: '指定发送人', 'all-direct': '全部单聊', 'at-me': '@我的消息' }
+const scopeHints = {
+  group: '只监听已选群聊中的消息。群聊建议用“前缀匹配”或明确的触发词，减少日常聊天误触。',
+  'all-group': '监听该账号所在全部群聊的消息，范围大；建议同时设置发送人白名单和使用明确的触发词。',
+  sender: '监听所选联系人的消息（包括他们发在群里的消息和与你的私聊），不只是私聊；如只想监听私聊请改用“全部单聊”+白名单。',
+  'all-direct': '只监听私聊消息（别人单独发给你的消息），不包含群聊；建议设置发送人白名单。',
+  'at-me': '只监听 @我 的消息；触发词可留空（留空表示所有 @我 消息都触发）。'
+}
+const matchModeHints = {
+  contains: '消息任意位置出现任一触发词即匹配（不区分大小写，英文/数字词不会匹配半个单词），并保留完整正文交给 Bot。',
+  prefix: '仅当消息开头是触发词时匹配，交给 Bot 的正文是触发词后面的内容；适合群聊防误触。'
+}
 const statusNames = {
   queued: '排队中', working: 'Bot 处理中', review: '待审核', sending: '发送中',
   sent: '已送达', simulated: '模拟完成', rejected: '已忽略', cancelled: '已取消', unknown: '结果待确认'
@@ -23,6 +34,7 @@ let discovering = false, discoveringMore = false, discoveryVersion = 0, searchVe
 let history = [], historyMore = true, historyLoading = false, historyTotal = null, messageFilter = 'all', messageQuery = '', historyVersion = 0, drag = null
 let stageTimer, timeoutText = null, settingTexts = {}, saveNotice = ''
 let lastDeleted = null, confirmIgnoreAll = false, editorStateUpdater = null
+let openDiagnostics = false
 const profileDrafts = new Map(), answers = new Map()
 const clone = value => structuredClone(value)
 
@@ -319,8 +331,8 @@ function chooseRule(id, reveal = false) {
 function addRule() {
   const rule = {
     id: `rule_${crypto.randomUUID()}`, name: '新规则', enabled: false, kind: 'group', targets: [],
-    bot: options.bots[0] || '', prefix: '#ai ', allowedSenders: '', mode: 'review',
-    sessionMode: 'continuous', replyPrompt: ''
+    bot: options.bots[0] || '', prefix: 'bug, 看下, 报错, DHRVI-', allowedSenders: '', mode: 'review',
+    sessionMode: 'continuous', matchMode: 'contains', replyPrompt: ''
   }
   change({ rules: [...draft.rules, rule] }); chooseRule(rule.id, true)
 }
@@ -380,7 +392,7 @@ function renderRules() {
   list.addEventListener('scroll', repositionRuleMenu, { passive: true })
   const nodes = [
     el('div', { class: 'section-head' }, el('h2', {}, '监听规则'), button('添加规则', addRule, { disabled: draft.rules.length >= 20 || busy, class: 'btn-sm' })),
-    el('p', { class: 'muted small section-sub' }, '按住左侧六点手柄拖拽调整匹配顺序，保存后生效。')
+    el('p', { class: 'muted small section-sub' }, '从上到下依次匹配，命中第一条规则后立即停止；按住左侧六点手柄拖拽调整顺序，保存后生效。')
   ]
   if (lastDeleted) {
     nodes.push(el('div', { class: 'undo-bar', role: 'status' },
@@ -474,14 +486,15 @@ function renderRows(focusId) {
         : (connectionNames[state.listeners[rule.id]] || '未启动')
     const prefixes = parsePrefixes(rule.prefix)
     const prefixLabel = prefixes.length ? prefixes.join(' / ') : '无'
+    const matchLabel = `${rule.matchMode === 'contains' ? '包含' : '前缀'} ${prefixLabel}`
     const body = el('div', { class: 'grow rule-body', onclick: () => chooseRule(rule.id, true) },
       el('div', { class: 'rule-title' },
         text(index + 1, 'badge'),
         button(rule.name || '未命名规则', event => { event.stopPropagation(); chooseRule(rule.id, true) }, { class: 'rule-name' }),
         text(rule.mode === 'auto' ? '自动' : '审核', `badge ${rule.mode === 'auto' ? 'mode-auto' : 'mode-review'}`),
         rule.enabled ? null : text('已停用', 'badge status-idle')),
-      el('div', { class: 'rule-info', title: `${scope[rule.kind]} · ${rule.bot || '未选 Bot'} · 前缀 ${prefixLabel} · ${connection}` },
-        `${scope[rule.kind]} · ${rule.bot || '未选 Bot'} · 前缀 ${prefixLabel} · ${connection}`))
+      el('div', { class: 'rule-info', title: `${scope[rule.kind]} · ${rule.bot || '未选 Bot'} · ${matchLabel} · ${connection}` },
+        `${scope[rule.kind]} · ${rule.bot || '未选 Bot'} · ${matchLabel} · ${connection}`))
     summary.addEventListener('blur', () => { /* keep menu open until click/escape */ })
     list.append(el('li', { class: `rule-row${selected === rule.id ? ' selected' : ''}${rule.enabled ? '' : ' is-disabled'}`, 'data-rule-id': rule.id }, handle, toggle, body, details))
   })
@@ -766,12 +779,17 @@ function renderEditor() {
   const botField = select('Orca Bot', rule.bot, [{ value: '', label: '请选择 Bot' }, ...[...new Set([...(options.bots || []), rule.bot])].filter(Boolean).map(name => ({ value: name, label: name }))], bot => patch({ bot }))
   const botControl = botField.querySelector('select')
 
-  const prefixChips = el('div', { class: 'prefix-chips', 'aria-label': '已识别的触发前缀' })
+  const matchMode = rule.matchMode === 'contains' ? 'contains' : 'prefix'
+  const prefixChips = el('div', { class: 'prefix-chips', 'aria-label': '已识别的触发词' })
   const prefixWarning = el('p', { class: 'small danger-text', hidden: true })
-  const prefixLabelText = rule.kind === 'at-me' ? '触发前缀（可选，支持多个）' : '触发前缀（必填，支持多个）'
+  const prefixLabelText = rule.kind === 'at-me'
+    ? (matchMode === 'contains' ? '触发词（可选，支持多个）' : '触发前缀（可选，支持多个）')
+    : (matchMode === 'contains' ? '触发词（必填，支持多个）' : '触发前缀（必填，支持多个）')
   const prefixInput = el('input', {
     value: rule.prefix, type: 'text', maxLength: 256, 'aria-label': prefixLabelText,
-    placeholder: '例如：#ai, /bot, 帮我（用逗号或分号分隔）'
+    placeholder: matchMode === 'contains'
+      ? '例如：bug, 看下, 报错, DHRVI-（用逗号或分号分隔）'
+      : '例如：#ai, /bot, 帮我（用逗号或分号分隔）'
   })
   const removePrefixAt = index => {
     const next = removePrefix(prefixInput.value, index)
@@ -799,7 +817,8 @@ function renderEditor() {
   prefixInput.addEventListener('blur', normalizePrefix)
 
   const promptInput = el('textarea', {
-    rows: 3, value: rule.replyPrompt, maxLength: 1000, 'aria-label': '回复要求（可选，最多 1000 字）'
+    rows: 3, value: rule.replyPrompt, maxLength: 1000, 'aria-label': '回复要求（可选，最多 1000 字）',
+    placeholder: '例如：先给结论，再列证据；不改代码不写数据库；信息不足时说明还缺什么'
   })
   const promptCount = text(`${(rule.replyPrompt || '').length}/1000`, 'small muted char-count')
   promptInput.addEventListener('input', () => {
@@ -830,30 +849,51 @@ function renderEditor() {
   if (rule.kind === 'group') form.append(picker(rule, 'group', 'targets'))
   if (rule.kind === 'sender') form.append(picker(rule, 'person', 'targets'))
   if (rule.kind === 'at-me') form.append(disclosure('限定群范围（可选）', picker(rule, 'group', 'targets', true)))
-  if (['all-group', 'all-direct'].includes(rule.kind)) form.append(el('p', { class: 'notice' }, '监听此账号的全部群聊或全部单聊，请使用明确前缀并按需设置白名单。'))
+  form.append(el('p', { class: 'small muted' }, scopeHints[rule.kind] || ''))
+  if (['all-group', 'all-direct'].includes(rule.kind)) {
+    form.append(el('p', { class: 'notice' }, '监听范围较大时，请同时使用明确的触发词和发送人白名单，避免把无关消息交给 Bot。'))
+  }
 
+  const triggerHint = el('p', { class: 'small muted' }, matchModeHints[matchMode])
   form.append(
     el('h3', {}, '触发与回复'),
     botField,
     disclosure('手动指定 Bot', input('Bot 名称', rule.bot, bot => { patch({ bot }); updateBotOptions() })),
+    select('触发词匹配方式', matchMode, [
+      { value: 'contains', label: '包含触发词（消息任意位置出现即匹配，推荐）' },
+      { value: 'prefix', label: '前缀匹配（仅消息开头匹配，适合群聊防误触）' }
+    ], value => { patch({ matchMode: value }); renderEditor() }),
     el('label', { class: 'field' }, el('span', {}, prefixLabelText), prefixInput),
     prefixChips,
     prefixWarning,
-    el('p', { class: 'small muted' }, '支持多个前缀，用逗号（, / ，）或分号（; / ；）分隔，回车会整理去重；不区分大小写，支持 #ai 问题、#AI：问题，#aihello 不匹配。'),
-    select('回复方式', rule.mode, [{ value: 'review', label: '先起草，审核后发送' }, { value: 'auto', label: '自动以本人身份回复' }], mode => { patch({ mode }); renderEditor() })
+    triggerHint,
+    el('p', { class: 'small muted' }, '支持多个触发词，用逗号（, / ，）或分号（; / ；）分隔，回车会整理去重；不区分大小写。连续消息（含先发截图再发触发词）会自动合并上下文。'),
+    select('回复方式', rule.mode, [{ value: 'review', label: '先起草，审核后发送' }, { value: 'auto', label: '自动以本人身份回复' }], mode => { patch({ mode }); renderEditor() }),
+    el('p', { class: 'small muted' }, '权限边界：审核只控制是否通过你的钉钉身份发送；Bot 能读写哪些文件、工具和数据库由 Orca 中该 Bot 的配置决定，请确认 Bot 本身为只读或已受控。')
   )
-  if (rule.mode === 'auto') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 答案将直接以你的身份发送。冷却时间与每日上限可在“设置 → 自动回复保护”中配置，触发时消息会转为待审核。'))
+  if (rule.mode === 'auto') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 答案将直接以你的身份发送（带“AI助手回复，非本人”标记）。冷却时间与每日上限可在“设置 → 自动回复保护”中配置：冷却按“规则 + 钉钉会话”计时，每日上限按账号当天所有自动规则合计；触发保护时消息会转为待审核，不会自动发送。'))
   form.append(disclosure('高级：会话与回复要求',
     select('会话模式', rule.sessionMode, [{ value: 'continuous', label: '连续对话' }, { value: 'single', label: '每次独立' }], sessionMode => patch({ sessionMode })),
+    el('p', { class: 'small muted' }, '连续对话：同一规则、会话和发送人复用同一个 Orca 会话以保留上下文；若发现上次任务仍在运行，会自动开启新会话隔离，避免回答串台。每次独立：每条消息新开会话，不保留上下文（拆条消息仍会先合并再处理）。'),
     promptField
   ))
   if (rule.kind !== 'sender') {
-    const wlSummary = text(`发送人白名单（${ids(rule.allowedSenders).length || '不限制'}）`)
-    form.append(disclosure(wlSummary, picker(rule, 'person', 'allowedSenders', true, count => {
-      wlSummary.textContent = `发送人白名单（${count || '不限制'}）`
-    })))
+    const wlCount = ids(rule.allowedSenders).length
+    const wlSummary = text(`发送人白名单（${wlCount || '不限制'}）`)
+    const wlHint = el('p', { class: 'small muted' }, wlCount
+      ? '仅白名单内的发送人会被监听和匹配；在列表中勾选/取消可展开查看或移除。'
+      : '当前未限制发送人：该监听范围内所有发送人的消息都会参与匹配，建议填写白名单。')
+    form.append(disclosure(wlSummary,
+      el('p', { class: 'small muted' }, '白名单同时作用于群聊和私聊范围（指定发送人规则除外）。'),
+      wlHint,
+      picker(rule, 'person', 'allowedSenders', true, count => {
+        wlSummary.textContent = `发送人白名单（${count || '不限制'}）`
+        wlHint.textContent = count
+          ? '仅白名单内的发送人会被监听和匹配；在列表中勾选/取消可展开查看或移除。'
+          : '当前未限制发送人：该监听范围内所有发送人的消息都会参与匹配，建议填写白名单。'
+      })))
   }
-  const simulation = el('textarea', { rows: 2, 'aria-label': '模拟消息内容', placeholder: '输入模拟问题，规则前缀自动补上' })
+  const simulation = el('textarea', { rows: 2, 'aria-label': '模拟消息内容', placeholder: '输入模拟问题，未命中触发词时会自动补上第一个触发词' })
   const simulateButton = button('运行模拟消息', () => action(async () => {
     if (dirty) throw new Error('请先保存配置')
     if (!simulation.value.trim()) throw new Error('请输入模拟消息')
@@ -865,7 +905,7 @@ function renderEditor() {
     el('h3', {}, '本地自测（不发钉钉）'),
     simulation,
     row(simulateButton, simulateHint),
-    el('p', { class: 'small muted' }, '审核只控制钉钉发送，Bot 工具权限由 Orca 控制。')
+    el('p', { class: 'small muted' }, '本地模拟使用独立的模拟会话（sim-group / sim-direct），不会写入真实会话上下文，也不会发送钉钉。')
   )
   target.append(form)
 
@@ -1015,6 +1055,7 @@ function renderMessages() {
       search,
       button('↻', () => { void loadHistory(true) }, { class: 'btn-sm icon-btn', 'aria-label': '刷新消息', title: '刷新消息' })))
 
+  const diagnostics = state.diagnostics || []
   const container = $('#messages')
   const statusCard = el('div', { class: 'card status-card' },
     el('div', { class: 'run-row' }, statusLine, runButton),
@@ -1023,6 +1064,11 @@ function renderMessages() {
       countChip('待审核', counts.review, 'review'),
       countChip('待确认', counts.unknown, 'unknown'),
       countChip('处理中', counts.active, 'active')),
+    el('div', { class: 'row between' },
+      text(`最近拦截/忽略 ${diagnostics.length} 条`, 'small muted'),
+      button('查看诊断日志', () => { openDiagnostics = true; switchTab('settings') }, {
+        class: 'btn-sm link-btn', title: '查看最近被忽略/拦截的消息及原因'
+      })),
     state.notice ? el('p', { class: 'small muted run-notice' }, state.notice) : null)
   container.replaceChildren(statusCard)
   if (warning) {
@@ -1090,7 +1136,11 @@ function renderJobs() {
         text(statusNames[job.status] || job.status, `badge${badgeClass}`),
         job.simulated ? text('本地模拟', 'badge') : null,
         job.auto ? text('自动回复', 'badge mode-auto') : null,
-        job.autoHeld ? text(job.autoHeld === 'cooldown' ? '冷却转审核' : '限额转审核', 'badge status-warn') : null),
+        job.autoHeld ? text(job.autoHeld === 'cooldown' ? '冷却转审核' : '限额转审核', 'badge status-warn') : null,
+        job.manualInterjection ? text('人工插话转审核', 'badge status-warn') : null,
+        Array.isArray(job.sourceMessageIds) && job.sourceMessageIds.length > 1
+          ? text(`合并 ${job.sourceMessageIds.length} 条`, 'badge')
+          : null),
       el('p', { class: 'job-meta' }, `${[job.senderName || job.sender, job.conversationName || draft.labels?.[job.conversation] || options.groups.find(item => item.id === job.conversation)?.name || job.conversation].filter((value, index, all) => all.indexOf(value) === index).map(readableName).join(' · ')} · ${new Date(job.createdAt).toLocaleString()}`),
       messageBlock('收到', job.question, 'question')
     )
@@ -1107,6 +1157,7 @@ function renderJobs() {
           ? '该会话仍在自动回复冷却期内，已转为待审核。'
           : '已达到每日自动发送上限，已转为待审核。'))
       }
+      if (job.reviewNote) item.append(el('p', { class: 'small muted' }, job.reviewNote))
       const answer = el('textarea', {
         rows: 3, value: answers.get(job.id) ?? job.answer, maxLength: 16000,
         'aria-label': `回复内容：${job.ruleName}`
@@ -1149,7 +1200,8 @@ function renderJobs() {
         class: 'btn-sm danger', title: '只取消此任务，不影响监听和其他任务'
       }))
     }
-    if (job.status === 'unknown' && ['bot', 'timeout', 'response'].includes(job.errorStage) && !job.auto) actions.push(button('重新生成', () => run('bridge.retryJob', { id: job.id }), { class: 'btn-sm' }))
+    if (job.status === 'unknown' && ['bot', 'timeout', 'response', 'session'].includes(job.errorStage) && !job.auto) actions.push(button('重新生成', () => run('bridge.retryJob', { id: job.id }), { class: 'btn-sm' }))
+    if (job.status === 'unknown') actions.push(button('同步结果', () => run('bridge.syncResult', { id: job.id }), { class: 'btn-sm', title: '从 Orca 原会话读取该任务是否已有 Bot 回复，不会重新调用 Bot' }))
     if (job.status === 'unknown') actions.push(button('解除待确认', () => run('bridge.dismissUnknown', { id: job.id }), { class: 'btn-sm' }))
     if (actions.length) item.append(row(...actions))
 
@@ -1270,7 +1322,8 @@ function renderSettings() {
     card(
       el('h3', {}, '自动回复保护'),
       el('p', { class: 'small muted' }, `今日自动发送尝试 ${state.autoUsageToday ?? 0} / ${draft.autoDailyLimit || '不限'}（包含结果待确认）`),
-      el('p', { class: 'small muted' }, '作用于回复方式为“自动”的规则；触发冷却或达到上限时，消息会转为待审核，不会自动发送。'),
+      el('p', { class: 'small muted' }, '作用于回复方式为“自动”的规则。冷却按“同规则 + 同钉钉会话”计时；每日上限按账号当天所有自动规则的自动发送尝试合计。触发冷却或达到上限时，消息会转为待审核，不会自动发送。'),
+      settingCheck('收到消息自动贴「收到」表情', 'autoAckReaction', '仅对回复方式为“自动”的规则生效：任务入队时给对方消息贴一个「收到」表情，提示正在处理；审核模式和本地模拟不贴表情。', true),
       numberSetting('autoCooldownSeconds', '同会话自动回复冷却（秒，0 为关闭）', 0, 86400),
       numberSetting('autoDailyLimit', '每日自动发送上限（0 为不限）', 0, 10000)
     ),
@@ -1280,7 +1333,8 @@ function renderSettings() {
       input('dws 可执行文件路径', draft.dwsPath, dwsPath => change({ dwsPath })),
       input('Orca CLI 路径', draft.orcaPath, orcaPath => change({ orcaPath })),
       field('Bot 回复超时秒数（30–3600）', timeoutInput),
-      timeoutHint
+      timeoutHint,
+      el('p', { class: 'small muted' }, '超过该时间仍未拿到 Bot 回复，任务会标为“待确认”，可在消息页点“同步结果”回读原会话；插件不会中断 Bot，也不会把后续消息塞进仍在运行的旧会话（会自动开启新会话隔离）。')
     ),
     card(
       el('h3', {}, '数据管理'),
@@ -1295,7 +1349,11 @@ function renderSettings() {
         })
       ),
       el('p', { class: 'small muted' }, '清理已结束记录不会影响待确认、处理中和待审核任务，也不会清除会话映射。'),
-      disclosure(`诊断日志（最近被忽略/拦截 ${diagnostics.length} 条，仅内存保留）`, diagnosticList)
+      (() => {
+        const node = disclosure(`诊断日志（最近被忽略/拦截 ${diagnostics.length} 条，仅内存保留）`, diagnosticList)
+        if (openDiagnostics) { node.open = true; openDiagnostics = false }
+        return node
+      })()
     ),
     options.issues?.length ? el('p', { class: 'notice' }, options.issues.join('；')) : null
   ]

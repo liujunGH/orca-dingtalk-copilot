@@ -112,6 +112,21 @@ function cleanSessions(input) {
   return sessions
 }
 
+function isStringArray(value) {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+
+function isMediaRefArray(value) {
+  return Array.isArray(value) && value.every(item => isObject(item) &&
+    typeof item.mediaId === 'string' && typeof item.messageId === 'string' &&
+    typeof item.conversationId === 'string' &&
+    (item.label === undefined || typeof item.label === 'string'))
+}
+
+function optionalStringArray(job, field) {
+  return job[field] === undefined || isStringArray(job[field])
+}
+
 function validStoredJob(job, expectedId) {
   return isObject(job) && job.id === expectedId &&
     typeof job.ruleId === 'string' && typeof job.ruleName === 'string' &&
@@ -126,6 +141,14 @@ function validStoredJob(job, expectedId) {
     (job.conversationName === undefined || typeof job.conversationName === 'string') &&
     (job.error === undefined || typeof job.error === 'string') &&
     (job.errorStage === undefined || typeof job.errorStage === 'string') &&
+    (job.sessionChat === undefined || typeof job.sessionChat === 'string') &&
+    (job.requestId === undefined || typeof job.requestId === 'string') &&
+    (job.reviewNote === undefined || typeof job.reviewNote === 'string') &&
+    (job.manualInterjection === undefined || typeof job.manualInterjection === 'boolean') &&
+    optionalStringArray(job, 'sourceMessageIds') &&
+    optionalStringArray(job, 'mediaFiles') &&
+    optionalStringArray(job, 'mediaErrors') &&
+    (job.mediaRefs === undefined || isMediaRefArray(job.mediaRefs)) &&
     (job.auto === undefined || typeof job.auto === 'boolean') &&
     (job.autoHeld === undefined || ['cooldown', 'daily-limit'].includes(job.autoHeld))
 }
@@ -153,7 +176,15 @@ function normalizeLegacyJob(job) {
     ...(typeof job.error === 'string' && job.error ? { error: job.error } : {}),
     ...(typeof job.errorStage === 'string' && job.errorStage ? { errorStage: job.errorStage } : {}),
     ...(job.auto === true ? { auto: true } : {}),
-    ...(['cooldown', 'daily-limit'].includes(job.autoHeld) ? { autoHeld: job.autoHeld } : {})
+    ...(['cooldown', 'daily-limit'].includes(job.autoHeld) ? { autoHeld: job.autoHeld } : {}),
+    ...(typeof job.sessionChat === 'string' && job.sessionChat ? { sessionChat: job.sessionChat } : {}),
+    ...(typeof job.requestId === 'string' && job.requestId ? { requestId: job.requestId } : {}),
+    ...(typeof job.reviewNote === 'string' && job.reviewNote ? { reviewNote: job.reviewNote } : {}),
+    ...(job.manualInterjection === true ? { manualInterjection: true } : {}),
+    ...(isStringArray(job.sourceMessageIds) ? { sourceMessageIds: job.sourceMessageIds.filter(value => typeof value === 'string') } : {}),
+    ...(isStringArray(job.mediaFiles) ? { mediaFiles: job.mediaFiles } : {}),
+    ...(isStringArray(job.mediaErrors) ? { mediaErrors: job.mediaErrors } : {}),
+    ...(isMediaRefArray(job.mediaRefs) ? { mediaRefs: job.mediaRefs } : {})
   })
 }
 

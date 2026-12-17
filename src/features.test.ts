@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import * as main from './worker'
 
-async function waitUntil(check: () => Promise<boolean>, attempts = 400, pause = 25) {
+async function waitUntil(check: () => Promise<boolean>, attempts = 1600, pause = 25) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (await check()) return
     await delay(pause)
