@@ -1,0 +1,48 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "dingtalk-personal-copilot",
+  "name": "钉钉个人副驾驶",
+  "version": "0.1.0",
+  "description": "DingTalk Personal Copilot for Orca: route selected DingTalk personal IM messages to local Orca Bots and send reviewed or auto replies as yourself.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.311"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "bridge",
+        "text": "钉钉副驾驶：未启动",
+        "icon": "plug",
+        "tooltip": "钉钉个人副驾驶",
+        "command": "bridge.showRules"
+      }
+    ],
+    "panels": [
+      {
+        "id": "dingtalk-personal-copilot",
+        "title": "钉钉个人副驾驶",
+        "icon": "blocks",
+        "entry": "panel/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "bridge.showRules",
+        "title": "钉钉个人副驾驶：查看监听规则"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

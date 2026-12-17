@@ -1,0 +1,13 @@
+{
+  "name": "orca-dingtalk-copilot",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "DingTalk Personal Copilot for Orca",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "orca plugin check .",
+    "validate": "orca plugin validate ."
+  }
+}

@@ -1,0 +1,163 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { STORAGE_LIMITS, createRuntimeRepository, jsonBytes } from '../src/storage.mjs'
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value))
+}
+
+function memoryStorage(initial = {}) {
+  const values = new Map(Object.entries(initial).map(([key, value]) => [key, clone(value)]))
+  return {
+    async get(key) {
+      return values.has(key) ? clone(values.get(key)) : null
+    },
+    async set(key, value) {
+      values.set(key, clone(value))
+    },
+    async delete(key) {
+      values.delete(key)
+    },
+    async keys() {
+      return [...values.keys()]
+    },
+    snapshot() {
+      return Object.fromEntries([...values].map(([key, value]) => [key, clone(value)]))
+    }
+  }
+}
+
+function makeJob(id, patch = {}) {
+  return {
+    id,
+    ruleId: 'one',
+    ruleName: '测试规则',
+    bot: '开发',
+    profile: 'corp:user',
+    conversation: 'cid',
+    sender: 'alice',
+    message: `msg-${id}`,
+    question: '问题',
+    answer: '',
+    status: 'review',
+    createdAt: '2026-12-16T00:00:00.000Z',
+    ...patch
+  }
+}
+
+function jobId(index) {
+  return index.toString(16).padStart(64, '0')
+}
+
+test('stores jobs and dedupe chunks under Orca storage limits', async () => {
+  const storage = memoryStorage()
+  const repository = createRuntimeRepository(storage)
+  const jobs = Array.from({ length: STORAGE_LIMITS.maxJobs }, (_, index) => makeJob(jobId(index), {
+    status: index < STORAGE_LIMITS.maxUnfinished ? 'review' : 'sent',
+    question: '问'.repeat(2500),
+    answer: index < STORAGE_LIMITS.maxUnfinished ? '答'.repeat(2500) : '答'.repeat(2500)
+  }))
+  const seen = Array.from({ length: STORAGE_LIMITS.maxSeen }, (_, index) => jobId(index + 1000))
+  const sessions = Object.fromEntries(Array.from({ length: 220 }, (_, index) => [jobId(index + 9000), `chat-${index}`]))
+
+  await repository.save({ jobs, seen, sessions })
+  const stored = storage.snapshot()
+  const jobKeys = Object.keys(stored).filter(key => key.startsWith('job.'))
+  const seenKeys = Object.keys(stored).filter(key => key.startsWith('seen.'))
+
+  assert.equal(jobKeys.length, STORAGE_LIMITS.maxJobs)
+  assert.equal(seenKeys.length, Math.ceil(STORAGE_LIMITS.maxSeen / STORAGE_LIMITS.seenChunkSize))
+  assert.ok(stored['state.v2'])
+  assert.equal(stored['state.v2'].jobIds.length, STORAGE_LIMITS.maxJobs)
+  for (const value of Object.values(stored)) {
+    assert.ok(jsonBytes(value) <= 256 * 1024)
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(stored, null, 2), 'utf8') < 5 * 1024 * 1024)
+
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.migrated, false)
+  assert.equal(loaded.jobs.length, STORAGE_LIMITS.maxJobs)
+  assert.equal(loaded.seen.length, STORAGE_LIMITS.maxSeen)
+  assert.equal(Object.keys(loaded.sessions).length, STORAGE_LIMITS.maxSessions)
+  assert.equal(loaded.jobs.filter(job => job.status === 'review').length, STORAGE_LIMITS.maxUnfinished)
+  for (const job of loaded.jobs.filter(job => job.status === 'sent')) {
+    assert.equal(job.historyTrimmed, true)
+    assert.ok(jsonBytes(job.question) <= STORAGE_LIMITS.historyFieldJsonBytes)
+    assert.ok(jsonBytes(job.answer) <= STORAGE_LIMITS.historyFieldJsonBytes)
+  }
+})
+
+test('migrates legacy runtime into keyed storage and removes the old key', async () => {
+  const storage = memoryStorage({
+    runtime: {
+      jobs: [{ id: 'old', status: 'sent', question: '旧问'.repeat(3000), answer: '旧答' }],
+      sessions: { session: 'chat' },
+      seen: ['dedupe']
+    }
+  })
+  const repository = createRuntimeRepository(storage)
+  const loaded = await repository.load()
+
+  assert.equal(loaded.migrated, true)
+  assert.equal(loaded.jobs[0].id, 'old')
+  assert.equal(loaded.jobs[0].bot, '')
+  assert.equal(loaded.jobs[0].answer, '旧答')
+  assert.equal(loaded.jobs[0].historyTrimmed, true)
+  assert.equal(loaded.sessions.session, 'chat')
+  assert.deepEqual(loaded.seen, ['dedupe'])
+
+  await repository.save(loaded)
+  const stored = storage.snapshot()
+  assert.equal(stored.runtime, undefined)
+  assert.equal(stored['state.v2'].v, 2)
+  assert.deepEqual(stored['job.old'].status, 'sent')
+  assert.deepEqual(stored['seen.0'], ['dedupe'])
+
+  const again = await createRuntimeRepository(storage).load()
+  assert.equal(again.migrated, false)
+  assert.equal(again.jobs[0].id, 'old')
+  assert.deepEqual(again.seen, ['dedupe'])
+})
+
+test('removes orphan job and seen keys on load', async () => {
+  const id = 'deadbeef'
+  const state = { v: 2, jobIds: [id], seenChunks: 1, seenCount: 1, sessions: {} }
+  const storage = memoryStorage({
+    'state.v2': state,
+    [`job.${id}`]: makeJob(id, { status: 'review' }),
+    'job.orphan': makeJob('orphan'),
+    'seen.0': ['a'],
+    'seen.1': ['b']
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.jobs.length, 1)
+  assert.deepEqual(loaded.seen, ['a'])
+  const keys = Object.keys(storage.snapshot())
+  assert.ok(!keys.includes('job.orphan'))
+  assert.ok(!keys.includes('seen.1'))
+})
+
+test('persists simulated jobs, readable names and simulated terminal status', async () => {
+  const id = 'simulated1'
+  const storage = memoryStorage()
+  const repository = createRuntimeRepository(storage)
+  await repository.save({
+    jobs: [makeJob(id, {
+      status: 'simulated',
+      simulated: true,
+      senderName: '模拟测试',
+      conversationName: '测试群',
+      question: '问'.repeat(3000),
+      answer: '答'.repeat(3000)
+    })],
+    sessions: {},
+    seen: []
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.jobs.length, 1)
+  assert.equal(loaded.jobs[0].status, 'simulated')
+  assert.equal(loaded.jobs[0].simulated, true)
+  assert.equal(loaded.jobs[0].senderName, '模拟测试')
+  assert.equal(loaded.jobs[0].conversationName, '测试群')
+  assert.equal(loaded.jobs[0].historyTrimmed, true)
+})

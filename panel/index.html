@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>钉钉个人副驾驶</title>
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<header>
+  <div class="row between">
+    <strong>钉钉个人副驾驶</strong>
+    <span id="status" class="badge status-idle">加载中</span>
+  </div>
+  <p class="muted">钉钉个人账号 → Orca Bot → 引用回复</p>
+</header>
+<nav aria-label="视图">
+  <button type="button" data-tab="messages" aria-selected="true">消息</button>
+  <button type="button" data-tab="rules">规则</button>
+  <button type="button" data-tab="settings">设置</button>
+</nav>
+<div id="error" role="alert" hidden></div>
+<div id="save-state" class="save-bar" aria-live="polite"></div>
+<main>
+  <section id="messages"></section>
+  <section id="rules" hidden></section>
+  <section id="settings" hidden></section>
+</main>
+<div id="announce" class="sr-only" aria-live="polite"></div>
+<script type="module" src="panel.js"></script>
+</body>
+</html>
