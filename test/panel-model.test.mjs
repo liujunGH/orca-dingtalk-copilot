@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {
   reorderRules, ids, mergeOptions, accountRules, pruneLabels, parsePrefixes,
   normalizePrefixText, removePrefix, duplicateRule, validateTriggerRegex, validateRuleDraft,
-  profileWarning, scopeCategory, switchScopeCategory, switchScopeTargetMode
+  profileWarning, scopeCategory, switchScopeCategory, switchScopeTargetMode,
+  formatJobMeta, canResetJobSession
 } from '../panel/model.mjs'
 
 const rules = ['a', 'b', 'c', 'd'].map(id => ({ id, name: id, enabled: true, targets: [id], allowedSenders: '' }))
@@ -178,4 +179,51 @@ test('scopeCategory and scope transitions cleanly map the 3-category UI and lega
     switchScopeTargetMode({ kind: 'all-direct', targets: [], allowedSenders: many }, 'direct'),
     { kind: 'direct', targets: [], allowedSenders: '' }
   )
+})
+
+test('formatJobMeta hides internal simulation conversation ids and deduplicates names', () => {
+  assert.equal(
+    formatJobMeta({
+      simulated: true,
+      senderName: '模拟测试',
+      conversation: 'sim-direct-rule_dd31b619'
+    }, { timeText: '2026/12/18 14:55:43' }),
+    '模拟测试 · 2026/12/18 14:55:43'
+  )
+  assert.equal(
+    formatJobMeta({
+      senderName: 'Alice Zhang',
+      conversationName: 'Alice Zhang',
+      conversation: 'cid-direct'
+    }, { timeText: '2026/12/18 10:30:54' }),
+    'Alice Zhang · 2026/12/18 10:30:54'
+  )
+  assert.equal(
+    formatJobMeta({
+      senderName: 'Bob',
+      conversation: 'cid-group'
+    }, { groups: [{ id: 'cid-group', name: '测试群' }], timeText: '2026/12/18 11:00:00' }),
+    'Bob · 测试群 · 2026/12/18 11:00:00'
+  )
+})
+
+test('canResetJobSession only allows non-simulated mapped jobs on continuous rules', () => {
+  const ruleList = [
+    { id: 'r-cont', sessionMode: 'continuous' },
+    { id: 'r-single', sessionMode: 'single' }
+  ]
+  const baseJob = {
+    ruleId: 'r-cont',
+    status: 'sent',
+    hasSession: true,
+    sessionChat: 'chat-1',
+    sessionMapped: true
+  }
+  assert.equal(canResetJobSession(baseJob, ruleList), true)
+  assert.equal(canResetJobSession({ ...baseJob, simulated: true }, ruleList), false)
+  assert.equal(canResetJobSession({ ...baseJob, ruleId: 'r-single' }, ruleList), false)
+  assert.equal(canResetJobSession({ ...baseJob, ruleId: 'r-deleted' }, ruleList), false)
+  assert.equal(canResetJobSession({ ...baseJob, sessionMapped: false }, ruleList), false)
+  assert.equal(canResetJobSession({ ...baseJob, status: 'working' }, ruleList), false)
+  assert.equal(canResetJobSession({ ...baseJob, hasSession: false }, ruleList), false)
 })

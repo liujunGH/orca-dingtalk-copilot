@@ -221,3 +221,28 @@ export function formatShortTime(value, now = new Date()) {
   const md = `${pad(date.getMonth() + 1)}/${pad(date.getDate())}`
   return date.getFullYear() === now.getFullYear() ? md : `${date.getFullYear()}/${md}`
 }
+
+export function formatJobMeta(job, { labels = {}, groups = [], timeText = '' } = {}) {
+  const sender = job?.senderName || job?.sender || ''
+  const rawConversation = String(job?.conversation || '')
+  const hideConversation = Boolean(job?.simulated) || /^sim-(?:group|direct)-/.test(rawConversation)
+  const conversation = hideConversation
+    ? ''
+    : (job?.conversationName || labels?.[rawConversation] || groups.find(item => item.id === rawConversation)?.name || rawConversation)
+  const names = []
+  for (const part of [sender, conversation]) {
+    const label = readableName(part)
+    if (label && !names.includes(label)) names.push(label)
+  }
+  if (timeText) names.push(timeText)
+  return names.join(' · ')
+}
+
+export function canResetJobSession(job, rules = [], activeStatuses = new Set(['queued', 'working', 'sending'])) {
+  if (!job || job.simulated || !job.hasSession || !job.sessionChat) return false
+  if (activeStatuses.has(job.status)) return false
+  const rule = (rules || []).find(item => item.id === job.ruleId)
+  if (!rule || rule.sessionMode !== 'continuous') return false
+  if (job.sessionMapped === false) return false
+  return true
+}

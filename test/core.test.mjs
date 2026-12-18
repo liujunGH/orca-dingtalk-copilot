@@ -10,7 +10,8 @@ import {
   formatCombinedQuestion, pickAnchorMessage, isSubstantiveMessage, extractMediaRefs,
   isDuplicateResend, ackReactionArgs,
   parseTriggerRegex,
-  analyzeTranscript, transcriptBaseline, sessionIsBusy
+  analyzeTranscript, transcriptBaseline, sessionIsBusy,
+  summarizeQuestionForTitle, buildJobChatTitle
 } from '../src/core.mjs'
 
 const rule = {
@@ -772,3 +773,30 @@ test('autoAckReaction config defaults to true, validates boolean and builds DWS 
   ])
 })
 
+
+
+test('chat titles include sender and cleaned question topic', () => {
+  const directRule = { kind: 'direct', name: '测试反馈 · Bug 排查' }
+  assert.equal(
+    buildJobChatTitle({
+      ruleName: '测试反馈 · Bug 排查', senderName: 'Alice Zhang',
+      question: '[图片][图片]bug 测试环境，导出模板没有配置'
+    }, directRule),
+    '测试反馈 · Bug 排查｜Alice Zhang：bug 测试环境，导出模板没有配置'
+  )
+  assert.equal(
+    buildJobChatTitle({
+      ruleName: '测试反馈 · Bug 排查', senderName: 'Alice',
+      question: '用户在约 2 秒内连续发送了 2 条消息（按时间顺序）：\n[消息 1]\n[图片]\n[消息 2 · 10:00:02]\n导出报表报错'
+    }, directRule),
+    '测试反馈 · Bug 排查｜Alice：导出报表报错'
+  )
+  assert.equal(
+    buildJobChatTitle({
+      ruleName: '周四发布 · 发版任务清单', senderName: 'Bob',
+      question: '[图片]'
+    }, { kind: 'group' }, '测试群'),
+    '周四发布 · 发版任务清单｜测试群·Bob：图片反馈'
+  )
+  assert.equal(summarizeQuestionForTitle('帮看下 导出报表报错'), '帮看下 导出报表报错')
+})

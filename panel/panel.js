@@ -1,7 +1,7 @@
 import {
   reorderRules, ids, mergeOptions, accountRules, pruneLabels, parsePrefixes,
   normalizePrefixText, removePrefix, duplicateRule, validateTriggerRegex, validateRuleDraft,
-  profileWarning, readableName, formatShortTime,
+  profileWarning, readableName, formatShortTime, formatJobMeta, canResetJobSession,
   scopeCategory, switchScopeCategory, switchScopeTargetMode
 } from './model.mjs'
 
@@ -1227,7 +1227,11 @@ function renderJobs() {
         Array.isArray(job.sourceMessageIds) && job.sourceMessageIds.length > 1
           ? text(`合并 ${job.sourceMessageIds.length} 条`, 'badge')
           : null),
-      el('p', { class: 'job-meta' }, `${[job.senderName || job.sender, job.conversationName || draft.labels?.[job.conversation] || options.groups.find(item => item.id === job.conversation)?.name || job.conversation].filter((value, index, all) => all.indexOf(value) === index).map(readableName).join(' · ')} · ${new Date(job.createdAt).toLocaleString()}`),
+      el('p', { class: 'job-meta' }, formatJobMeta(job, {
+        labels: draft.labels,
+        groups: options.groups,
+        timeText: new Date(job.createdAt).toLocaleString()
+      })),
       messageBlock('收到', job.question, 'question')
     )
     if (job.error) {
@@ -1291,26 +1295,29 @@ function renderJobs() {
     if (job.status === 'unknown') actions.push(button('解除待确认', () => run('bridge.dismissUnknown', { id: job.id }), { class: 'btn-sm' }))
     if (actions.length) item.append(row(...actions))
 
-    const quick = [button('复制会话 ID', async event => {
-      const target = event?.currentTarget
-      const value = job.sessionChat ? `orca_session_id:${job.sessionChat}` : job.conversation
-      const ok = await copyText(value)
-      if (target) {
-        target.textContent = ok ? '已复制' : '复制失败'
-        setTimeout(() => { if (target.isConnected) target.textContent = '复制会话 ID' }, 1200)
-      }
-      announce(ok ? `已复制会话 ID：${value}` : '复制失败')
-    }, { class: 'btn-sm link-btn', title: job.sessionChat ? '复制 Orca 会话 ID' : '复制钉钉会话 ID' })]
+    const quick = []
+    if (job.sessionChat || !job.simulated) {
+      quick.push(button('复制会话 ID', async event => {
+        const target = event?.currentTarget
+        const value = job.sessionChat ? `orca_session_id:${job.sessionChat}` : job.conversation
+        const ok = await copyText(value)
+        if (target) {
+          target.textContent = ok ? '已复制' : '复制失败'
+          setTimeout(() => { if (target.isConnected) target.textContent = '复制会话 ID' }, 1200)
+        }
+        announce(ok ? `已复制会话 ID：${value}` : '复制失败')
+      }, { class: 'btn-sm link-btn', title: job.sessionChat ? '复制 Orca 会话 ID' : '复制钉钉会话 ID' }))
+    }
     if (job.hasSession && job.sessionChat) {
       quick.push(button('在 Orca 中打开', () => action(async () => {
         acceptSnapshot(await api.request('bridge.openChat', { jobId: job.id }))
         renderMessages()
       }), { class: 'btn-sm link-btn', title: '在 Orca 中打开此会话（由 Bot 会话 ID 定位）' }))
-      if (!activeStatuses.has(job.status)) {
+      if (canResetJobSession(job, state.config.rules, activeStatuses)) {
         quick.push(button('重置上下文', event => inlineConfirm(event.currentTarget, '确认重置上下文', () => run('bridge.resetSession', { jobId: job.id })), { class: 'btn-sm link-btn', title: '清除此会话的 Orca 上下文映射' }))
       }
     }
-    item.append(row(...quick))
+    if (quick.length) item.append(row(...quick))
     list.append(item)
   }
   if (!jobs.length) {

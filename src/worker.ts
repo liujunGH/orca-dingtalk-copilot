@@ -22,6 +22,7 @@ import {
   reconnectDelayMs,
   MAX_RECONNECT_FAILURES,
   buildSimulationEvent,
+  buildJobChatTitle,
   jobKey,
   sessionKey,
   aggregationKey,
@@ -235,12 +236,14 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
 
   const displayJob = (job: Job): Job => {
-    const chat = sessions[sessionKey(job)] ?? job.sessionChat
+    const mappedChat = !job.simulated ? sessions[sessionKey(job)] : undefined
+    const chat = mappedChat ?? job.sessionChat
     const conversationName = discoveredNames.get(job.profile)?.get(job.conversation) || job.conversationName || config.labels?.[job.conversation]
     return {
       ...job,
       ...(conversationName ? { conversationName } : {}),
       hasSession: Boolean(chat),
+      sessionMapped: Boolean(mappedChat),
       ...(chat ? { sessionChat: chat } : {})
     }
   }
@@ -367,8 +370,8 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
-  const cli = (args: string[], input = '', signal = taskControl.signal) =>
-    runJson(config.orcaPath, [...args, '--environment', 'local', '--json'], input, signal)
+  const cli = (args: string[], input = '', signal = taskControl.signal, options?: { timeoutMs?: number }) =>
+    runJson(config.orcaPath, [...args, '--environment', 'local', '--json'], input, signal, options)
 
   const idleSignal = () => taskControl.signal.aborted ? new AbortController().signal : taskControl.signal
 
@@ -760,14 +763,24 @@ export default async function activate(orca: OrcaWorkerApi) {
         )
       }
       promptParts.push(`用户问题：\n${job.question}`)
+      const conversationName = discoveredNames.get(job.profile)?.get(job.conversation) ||
+        job.conversationName || config.labels?.[job.conversation] || ''
+      const chatTitle = buildJobChatTitle(job, rule, conversationName)
       const receipt = await cli([
         'orchestration', 'send', '--to', `bot:${job.bot}`, '--from', BRIDGE_SENDER,
-        '--chat', currentChat, '--type', 'question', '--subject', `钉钉 ${job.ruleName}`,
+        '--chat', currentChat, '--type', 'question', '--subject', chatTitle,
         '--body-file', '-', '--full'
       ], promptParts.join('\n\n'), signal)
       const requestId = receipt.message?.id
       const chat = receipt.message?.to_handle?.replace(/^orca_session_id:/, '')
       if (!requestId || !chat || chat === 'new') throw new Error('Orca 回执不完整')
+      if (currentChat === 'new') {
+        try {
+          await cli(['chat', 'rename', '--session', chat, '--name', chatTitle], '', signal, { timeoutMs: 8000 })
+        } catch {
+          // Older Orca hosts cannot rename chats; keep the task running with the readable --subject.
+        }
+      }
       job.sessionChat = chat
       job.requestId = requestId
       if (!job.simulated && rule.sessionMode === 'continuous') {
