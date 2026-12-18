@@ -14,7 +14,7 @@ const STATE_KEY = 'state.v2'
 const LEGACY_RUNTIME_KEY = 'runtime'
 const JOB_PREFIX = 'job.'
 const SEEN_PREFIX = 'seen.'
-const TERMINAL_STATUSES = new Set(['sent', 'rejected', 'simulated', 'cancelled'])
+const TERMINAL_STATUSES = new Set(['sent', 'rejected', 'simulated', 'cancelled', 'executed'])
 const STORED_JOB_ID = /^[A-Za-z0-9_-]{1,128}$/
 
 export function jsonBytes(value) {
@@ -150,6 +150,7 @@ function validStoredJob(job, expectedId) {
     optionalStringArray(job, 'mediaErrors') &&
     (job.mediaRefs === undefined || isMediaRefArray(job.mediaRefs)) &&
     (job.auto === undefined || typeof job.auto === 'boolean') &&
+    (job.execOnly === undefined || typeof job.execOnly === 'boolean') &&
     (job.autoHeld === undefined || ['cooldown', 'daily-limit'].includes(job.autoHeld))
 }
 
@@ -176,6 +177,7 @@ function normalizeLegacyJob(job) {
     ...(typeof job.error === 'string' && job.error ? { error: job.error } : {}),
     ...(typeof job.errorStage === 'string' && job.errorStage ? { errorStage: job.errorStage } : {}),
     ...(job.auto === true ? { auto: true } : {}),
+    ...(job.execOnly === true ? { execOnly: true } : {}),
     ...(['cooldown', 'daily-limit'].includes(job.autoHeld) ? { autoHeld: job.autoHeld } : {}),
     ...(typeof job.sessionChat === 'string' && job.sessionChat ? { sessionChat: job.sessionChat } : {}),
     ...(typeof job.requestId === 'string' && job.requestId ? { requestId: job.requestId } : {}),

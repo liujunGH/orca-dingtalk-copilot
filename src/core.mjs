@@ -15,9 +15,48 @@ export const MAX_LISTENER_SCOPES = 20
 export const MAX_LABELS = 1000
 export const MAX_DISCOVERY_OPTIONS = 500
 export const MAX_PREFIXES = 20
-export const RULE_KINDS = ['group', 'all-group', 'sender', 'all-direct', 'at-me']
+export const RULE_KINDS = ['group', 'all-group', 'direct', 'sender', 'all-direct', 'at-me']
 export const SESSION_MODES = ['continuous', 'single']
-export const MATCH_MODES = ['prefix', 'contains']
+export const REPLY_MODES = ['review', 'auto', 'exec']
+export const MATCH_MODES = ['prefix', 'contains', 'regex']
+
+const REGEX_LITERAL_RE = /^\/([\s\S]+)\/([a-z]*)$/
+const ALLOWED_REGEX_FLAGS = /^[imsu]*$/
+const CHAR_CLASS_RE = /\[(?:\\.|[^\]\\])*\]/g
+const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/
+
+function hasNestedQuantifier(pattern) {
+  return NESTED_QUANTIFIER_RE.test(pattern.replace(CHAR_CLASS_RE, '[]'))
+}
+
+export function parseTriggerRegex(raw) {
+  const source = typeof raw === 'string' ? raw.trim() : ''
+  if (!source) return { regex: null, error: '' }
+  let pattern = source
+  let flags = 'i'
+  const literal = source.match(REGEX_LITERAL_RE)
+  if (literal) {
+    pattern = literal[1]
+    const rawFlags = literal[2]
+    if (!ALLOWED_REGEX_FLAGS.test(rawFlags)) {
+      return { regex: null, error: '正则仅支持 i / m / s / u 标志（不要使用 g / y）' }
+    }
+    flags = [...new Set(rawFlags.split(''))].join('')
+  }
+  if (hasNestedQuantifier(pattern)) {
+    return { regex: null, error: '正则表达式包含嵌套量词，存在回溯性能风险，请简化表达式' }
+  }
+  let regex
+  try {
+    regex = new RegExp(pattern, flags)
+  } catch {
+    return { regex: null, error: '正则表达式语法无效' }
+  }
+  if (regex.test('')) {
+    return { regex: null, error: '正则表达式不能匹配空字符串' }
+  }
+  return { regex, error: '' }
+}
 export const AGGREGATION = {
   lookbackMs: 60000,
   lookbackMaxMessages: 5,
@@ -142,7 +181,7 @@ function normalizedRule(rule) {
   }
   if (typeof rule.enabled !== 'boolean' ||
       !RULE_KINDS.includes(rule.kind) ||
-      !['review', 'auto'].includes(rule.mode) ||
+      !REPLY_MODES.includes(rule.mode) ||
       !SESSION_MODES.includes(sessionMode) ||
       !MATCH_MODES.includes(matchMode)) {
     throw new Error('规则类型错误')
@@ -152,16 +191,25 @@ function normalizedRule(rule) {
   const targets = ['all-group', 'all-direct'].includes(rule.kind)
     ? []
     : parseIdList(rawTargets, MAX_TARGETS)
-  const allowedSenders = rule.kind === 'sender' ? [] : ruleAllowedSenders(rule)
+  const allowedSenders = ['direct', 'sender'].includes(rule.kind) ? [] : ruleAllowedSenders(rule)
   if (rule.enabled && (!rule.bot.trim() || !rule.name.trim())) throw new Error('启用规则需填写名称和 Bot')
   if (rule.enabled && rule.kind === 'group' && !targets.length) throw new Error('指定群聊规则请至少选择一个群')
+  if (rule.enabled && rule.kind === 'direct' && !targets.length) throw new Error('指定单聊规则请至少选择一位联系人')
   if (rule.enabled && rule.kind === 'sender' && !targets.length) throw new Error('指定发送人规则请至少选择一位联系人')
-  const prefixes = parsePrefixes(rule.prefix)
-  if (rule.enabled && rule.kind !== 'at-me' && !prefixes.length) throw new Error('该监听范围需填写触发前缀')
   if (rule.prefix.length > 256) throw new Error('触发前缀过长')
-  if (prefixes.length > MAX_PREFIXES) throw new Error(`触发前缀不能超过 ${MAX_PREFIXES} 个`)
-  if (rule.prefix.trim().startsWith(AI_REPLY_PREFIX) || prefixes.some(trigger => trigger.startsWith(AI_REPLY_PREFIX))) {
-    throw new Error('触发前缀不能使用 AI 回复标记')
+  if (matchMode === 'regex') {
+    const trimmedRegex = rule.prefix.trim()
+    if (rule.enabled && rule.kind !== 'at-me' && !trimmedRegex) throw new Error('该监听范围需填写触发正则')
+    if (trimmedRegex.includes(AI_REPLY_PREFIX)) throw new Error('触发前缀不能使用 AI 回复标记')
+    const { error } = parseTriggerRegex(trimmedRegex)
+    if (error) throw new Error(error)
+  } else {
+    const prefixes = parsePrefixes(rule.prefix)
+    if (rule.enabled && rule.kind !== 'at-me' && !prefixes.length) throw new Error('该监听范围需填写触发前缀')
+    if (prefixes.length > MAX_PREFIXES) throw new Error(`触发前缀不能超过 ${MAX_PREFIXES} 个`)
+    if (rule.prefix.trim().startsWith(AI_REPLY_PREFIX) || prefixes.some(trigger => trigger.startsWith(AI_REPLY_PREFIX))) {
+      throw new Error('触发前缀不能使用 AI 回复标记')
+    }
   }
   return {
     id: rule.id, name: rule.name, enabled: rule.enabled, kind: rule.kind,
@@ -251,6 +299,9 @@ export function scopesForRule(rule) {
   if (rule.kind === 'all-group') {
     return [{ key: 'all-group', listenKind: 'all-group', target: '' }]
   }
+  if (rule.kind === 'direct') {
+    return targets.map(target => ({ key: `direct:${target}`, listenKind: 'direct', target }))
+  }
   if (rule.kind === 'sender') {
     return targets.map(target => ({ key: `sender:${target}`, listenKind: 'sender', target }))
   }
@@ -285,9 +336,15 @@ export function listenerArgs(config, scope) {
     target = targets[0] ?? ''
     if (scope.kind === 'group') listenKind = 'group'
     else if (scope.kind === 'all-group') listenKind = 'all-group'
+    else if (scope.kind === 'direct') listenKind = 'direct'
     else if (scope.kind === 'sender') listenKind = 'sender'
     else if (scope.kind === 'all-direct') listenKind = 'all-direct'
     else listenKind = 'at-me'
+  }
+  if (listenKind === 'direct') {
+    const args = ['--profile', config.profile, 'event', 'consume', 'user_im_message_receive_o2o']
+    if (target) args.push('--open-dingtalk-id', target)
+    return [...args, '--flatten', '--format', 'ndjson']
   }
   const args = ['--profile', config.profile, 'event', '+listen-im', '--kind', listenKind, '--events', 'message']
   if (listenKind === 'group' && target) args.push('--chat-id', target)
@@ -325,6 +382,9 @@ export function normalizeEvent(input) {
   }
   if (typeof normalized.content !== 'string' && typeof normalized.text === 'string') {
     normalized.content = normalized.text
+  }
+  if ((!normalized.type || normalized.type === 'event') && typeof normalized.event_type === 'string') {
+    normalized.type = normalized.event_type
   }
   if (typeof normalized.type !== 'string' && typeof normalized.eventKey === 'string') {
     normalized.type = normalized.eventKey
@@ -389,6 +449,13 @@ function isAsciiWordChar(character) {
   return typeof character === 'string' && character.length === 1 && /[A-Za-z0-9_]/.test(character)
 }
 
+function isWordEndGlued(lastChar, after) {
+  if (!after || !lastChar) return false
+  if (/[A-Za-z]/.test(lastChar)) return /[A-Za-z_]/.test(after)
+  if (/[0-9_]/.test(lastChar)) return /[A-Za-z0-9_]/.test(after)
+  return false
+}
+
 export function findTriggerIndex(text, trigger) {
   if (typeof text !== 'string' || typeof trigger !== 'string' || !trigger) return -1
   const lower = text.toLowerCase()
@@ -399,7 +466,7 @@ export function findTriggerIndex(text, trigger) {
     const afterIndex = index + trigger.length
     const after = afterIndex < text.length ? text[afterIndex] : ''
     const startOk = !(isAsciiWordChar(trigger[0]) && before && isAsciiWordChar(before))
-    const endOk = !(isAsciiWordChar(trigger[trigger.length - 1]) && after && isAsciiWordChar(after))
+    const endOk = !isWordEndGlued(trigger[trigger.length - 1], after)
     if (startOk && endOk) return index
     index = lower.indexOf(needle, index + 1)
   }
@@ -428,14 +495,29 @@ function stripTriggers(text, triggers) {
   return output
 }
 
+function stripRegexMatches(text, rawRegex) {
+  const { regex } = parseTriggerRegex(rawRegex)
+  if (!regex) return text
+  const flags = regex.flags.includes('g') ? regex.flags : `${regex.flags}g`
+  return text.replace(new RegExp(regex.source, flags), ' ')
+}
+
 export function isBareTrigger(content, prefix, matchMode = 'prefix') {
-  const triggers = parsePrefixes(prefix)
-  if (!triggers.length) return false
   if (typeof content !== 'string' || !content.trim()) return false
   const trimmed = content.trimStart()
   if (trimmed.startsWith(AI_REPLY_PREFIX)) return false
   let text = cleanMessageContent(content)
   text = stripLeadingMentions(text)
+  if (matchMode === 'regex') {
+    if (typeof prefix !== 'string' || !prefix.trim()) return false
+    const { regex } = parseTriggerRegex(prefix)
+    if (!regex) return false
+    text = stripRegexMatches(maskMessageNoise(text), prefix)
+    text = text.replace(/[\s:：,，.。!！?？~～\-—_、;；"'“”‘’()（）\[\]【】]+/g, '')
+    return !text
+  }
+  const triggers = parsePrefixes(prefix)
+  if (!triggers.length) return false
   if (matchMode === 'prefix') {
     // For prefix mode only the leading trigger counts; remaining text must be separator/punctuation only.
     const ordered = [...triggers].sort((a, b) => b.length - a.length)
@@ -481,9 +563,29 @@ export function matchContent(rule, content) {
   if (typeof content !== 'string') return { matched: false, question: '', bare: false }
   const trimmed = content.trimStart()
   if (!trimmed || trimmed.startsWith(AI_REPLY_PREFIX)) return { matched: false, question: '', bare: false }
-  const triggers = parsePrefixes(rule?.prefix)
-  const matchMode = rule?.matchMode === 'contains' ? 'contains' : 'prefix'
+  const matchMode = MATCH_MODES.includes(rule?.matchMode) ? rule.matchMode : 'prefix'
   const clean = content.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+  if (matchMode === 'regex') {
+    const rawRegex = typeof rule?.prefix === 'string' ? rule.prefix.trim() : ''
+    if (!rawRegex) {
+      if (rule?.kind === 'at-me') {
+        if (!clean) return { matched: false, question: '', bare: false }
+        return { matched: true, question: clean, bare: false }
+      }
+      const question = trimmed.trim()
+      return question && question.length <= MAX_MESSAGE_CHARS
+        ? { matched: true, question, bare: false }
+        : { matched: false, question: '', bare: false }
+    }
+    const { regex } = parseTriggerRegex(rawRegex)
+    if (!regex) return { matched: false, question: '', bare: false }
+    const masked = maskMessageNoise(clean)
+    if (!regex.test(masked)) return { matched: false, question: '', bare: false }
+    const question = cleanMessageContent(content)
+    const safe = question.length <= MAX_MESSAGE_CHARS ? question : question.slice(0, MAX_MESSAGE_CHARS)
+    return { matched: true, question: safe, bare: isBareTrigger(content, rule.prefix, 'regex') }
+  }
+  const triggers = parsePrefixes(rule?.prefix)
   const ordered = [...triggers].sort((a, b) => b.length - a.length)
   if (rule?.kind === 'at-me' && !ordered.length) {
     if (!clean) return { matched: false, question: '', bare: false }
@@ -530,6 +632,7 @@ export function evaluateEvent(rule, event) {
   const types = {
     group: ['user_im_message_receive_group', 'user_im_message_receive_group_all'],
     'all-group': ['user_im_message_receive_group', 'user_im_message_receive_group_all'],
+    direct: ['user_im_message_receive_o2o', 'user_im_message_receive_o2o_all'],
     sender: ['user_im_message_receive_user', 'user_im_message_receive_o2o', 'user_im_message_receive_o2o_all'],
     'all-direct': ['user_im_message_receive_o2o', 'user_im_message_receive_o2o_all'],
     'at-me': ['user_im_message_receive_at']
@@ -540,14 +643,14 @@ export function evaluateEvent(rule, event) {
     if (rule.kind === 'group' && (!targets.length || !targets.includes(event.conversation_id))) {
       return { accepted: null, matched: false, reason: 'scope' }
     }
-    if (rule.kind === 'sender' && (!targets.length || !targets.includes(event.sender_open_dingtalk_id))) {
+    if (['direct', 'sender'].includes(rule.kind) && (!targets.length || !targets.includes(event.sender_open_dingtalk_id))) {
       return { accepted: null, matched: false, reason: 'scope' }
     }
     if (rule.kind === 'at-me' && targets.length && !targets.includes(event.conversation_id)) {
       return { accepted: null, matched: false, reason: 'scope' }
     }
   }
-  if (rule.kind !== 'sender') {
+  if (!['direct', 'sender'].includes(rule.kind)) {
     const allow = ruleAllowedSenders(rule)
     if (allow.length && !allow.includes(event.sender_open_dingtalk_id)) {
       return { accepted: null, matched: false, reason: 'whitelist' }
@@ -569,7 +672,7 @@ export function buildSimulationEvent(rule, content) {
   const trimmed = content.trim()
   if (trimmed.length > MAX_MESSAGE_CHARS) throw new Error(`模拟消息不能超过 ${MAX_MESSAGE_CHARS} 字`)
   const targets = ruleTargets(rule)
-  const allow = rule.kind === 'sender' ? [] : ruleAllowedSenders(rule)
+  const allow = ['direct', 'sender'].includes(rule.kind) ? [] : ruleAllowedSenders(rule)
   let conversation_id
   let sender_open_dingtalk_id
   let type
@@ -582,6 +685,11 @@ export function buildSimulationEvent(rule, content) {
     conversation_id = `sim-group-${rule.id}`
     sender_open_dingtalk_id = allow[0] || `sim-sender-${rule.id}`
     type = 'user_im_message_receive_group_all'
+  } else if (rule.kind === 'direct') {
+    if (!targets.length) throw new Error('指定单聊规则尚未选择联系人')
+    sender_open_dingtalk_id = targets[0]
+    conversation_id = `sim-direct-${rule.id}`
+    type = 'user_im_message_receive_o2o'
   } else if (rule.kind === 'sender') {
     if (!targets.length) throw new Error('指定发送人规则尚未选择联系人')
     sender_open_dingtalk_id = targets[0]
@@ -596,8 +704,12 @@ export function buildSimulationEvent(rule, content) {
     sender_open_dingtalk_id = allow[0] || `sim-sender-${rule.id}`
     type = 'user_im_message_receive_at'
   }
-  const trigger = parsePrefixes(rule.prefix)[0] ?? ''
-  const body = trigger && !matchContent(rule, trimmed).matched ? `${trigger} ${trimmed}` : trimmed
+  const body = rule.matchMode === 'regex'
+    ? trimmed
+    : (() => {
+        const trigger = parsePrefixes(rule.prefix)[0] ?? ''
+        return trigger && !matchContent(rule, trimmed).matched ? `${trigger} ${trimmed}` : trimmed
+      })()
   const event = {
     type,
     message_id: `sim_${Date.now()}_${randomUUID().slice(0, 8)}`,
@@ -607,7 +719,9 @@ export function buildSimulationEvent(rule, content) {
     content: body,
     simulated: true
   }
-  if (!evaluateEvent(rule, event).matched) throw new Error('模拟消息不满足规则，请检查触发词和白名单')
+  if (!evaluateEvent(rule, event).matched) {
+    throw new Error(rule.matchMode === 'regex' ? '模拟消息未命中正则触发条件，请修改测试内容' : '模拟消息不满足规则，请检查触发词和白名单')
+  }
   return event
 }
 
@@ -648,7 +762,7 @@ export function isSubstantiveMessage(message, rule) {
   if (Array.isArray(message.mediaRefs) && message.mediaRefs.length) return true
   const content = typeof message.content === 'string' ? message.content : ''
   if (!content.trim()) return false
-  const matchMode = rule?.matchMode === 'contains' ? 'contains' : 'prefix'
+  const matchMode = MATCH_MODES.includes(rule?.matchMode) ? rule.matchMode : 'prefix'
   if (isBareTrigger(content, rule?.prefix ?? '', matchMode)) return false
   const stripped = maskMessageNoise(cleanMessageContent(content)).replace(/[\s:：,，.。!！?？~～\-—_、;；"'“”‘’()（）\[\]【】]+/g, '')
   return Boolean(stripped)
@@ -671,7 +785,9 @@ function isHighInfoMessage(message, rule) {
   const content = typeof message?.content === 'string' ? message.content : ''
   const clean = maskMessageNoise(cleanMessageContent(content))
   if (clean.trimStart().startsWith('[文件]')) return false
-  const withoutTriggers = stripTriggers(clean, parsePrefixes(rule?.prefix))
+  const withoutTriggers = rule?.matchMode === 'regex'
+    ? stripRegexMatches(clean, rule?.prefix)
+    : stripTriggers(clean, parsePrefixes(rule?.prefix))
   const stripped = withoutTriggers.replace(DEDUP_PUNCT_RE, '')
   return stripped.length >= 6 && !/^\d+$/.test(stripped)
 }
@@ -696,7 +812,9 @@ function normalizeDedupText(text, rule) {
     .replace(/用户在约\s*\d+\s*秒内连续发送了\s*\d+\s*条消息（按时间顺序）：/g, ' ')
     .replace(/\[消息\s*\d+(?:\s*·\s*[^\]]+)?\]/g, ' ')
     .replace(/\[(图片|附件)\]/g, ' ')
-  cleaned = stripTriggers(cleaned, parsePrefixes(rule?.prefix))
+  cleaned = rule?.matchMode === 'regex'
+    ? stripRegexMatches(cleaned, rule?.prefix)
+    : stripTriggers(cleaned, parsePrefixes(rule?.prefix))
   return cleaned.replace(DEDUP_PUNCT_RE, '').toLowerCase()
 }
 
@@ -713,7 +831,7 @@ export function isDuplicateResend(candidate, existingJobs, rule, now = Date.now(
         job.sender !== candidate.sender) continue
     const active = job.status === 'queued' || job.status === 'working'
     let recent = false
-    if (!active && (job.status === 'review' || job.status === 'sent')) {
+    if (!active && (job.status === 'review' || job.status === 'sent' || job.status === 'executed')) {
       const created = Date.parse(job.createdAt)
       if (Number.isFinite(created) && now - created >= 0 && now - created <= windowMs) recent = true
     }

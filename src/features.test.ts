@@ -27,7 +27,7 @@ const readStdin = callback => {
   process.stdin.on('end', () => callback(text))
 }
 const file = suffix => __filename + '.' + suffix
-if (args.includes('+listen-im')) {
+if (args.includes('+listen-im') || (args.includes('event') && args.includes('consume'))) {
   fs.appendFileSync(file('listeners'), JSON.stringify(args) + '\\n')
   console.error('[event] ready event_key=fixture')
   let processed = 0
@@ -51,6 +51,9 @@ if (args.includes('+listen-im')) {
     fs.appendFileSync(file('reply'), JSON.stringify({ args, text }) + '\\n')
     output({ deliveryStatus: 'DELIVERED', openMessageId: 'reply' })
   })
+} else if (args.includes('+messages-add-emoji')) {
+  fs.appendFileSync(file('ack'), JSON.stringify(args) + '\\n')
+  output({ ok: true })
 } else if (args.includes('orchestration') && args.includes('send')) {
   readStdin(text => {
     fs.appendFileSync(file('send'), JSON.stringify({ args, text }) + '\\n')
@@ -197,7 +200,108 @@ test('auto replies honor cooldown and daily limit, notify toggle, diagnostics an
     assert.equal(quiet.running, true)
   } finally {
     await worker.deactivate()
-    await rm(directory, { recursive: true, force: true })
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('exec mode runs the Bot and finishes as executed without sending anything to DingTalk', async () => {
+  const { directory, binary } = await createFeatureFixture()
+  const host = mockHost({ storage: { config: baseConfig(binary, [rule({ mode: 'exec', name: '仅执行规则' })]) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('bridge.start')
+    await waitUntil(async () => {
+      const state: any = await worker.request('bridge.state')
+      return state.running && state.listeners.one === 'ready'
+    })
+    await emit(binary, { message_id: 'msg-exec', content: '#ai 只执行不回钉钉' })
+    let state: any
+    await waitUntil(async () => {
+      state = await worker.request('bridge.state')
+      const job = state.jobs.find((item: any) => item.message === 'msg-exec')
+      return job?.status === 'executed'
+    })
+    const job = state.jobs.find((item: any) => item.message === 'msg-exec')
+    assert.equal(job.execOnly, true)
+    assert.equal(job.answer, 'fixture answer')
+    assert.match(state.notice, /不回钉钉/)
+    assert.equal(state.counts.review, 0)
+    assert.equal(state.counts.unknown, 0)
+    assert.equal(state.counts.active, 0)
+    assert.equal(await readFile(binary + '.reply', 'utf8').catch(() => ''), '', 'exec mode never sends a DingTalk reply')
+    assert.ok(!host.calls.some(call => call.method === 'notifications.show' && String((call.params as any)?.title).includes('待审核')), 'exec mode does not create review notifications')
+    const sends = (await readFile(binary + '.send', 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    assert.match(sends[0].text, /仅执行模式，不回钉钉/)
+    assert.match(sends[0].text, /不会发回钉钉/)
+    assert.ok(!sends[0].text.includes('交给你确认发送'), 'exec prompt must not tell the Bot its reply will be sent to DingTalk')
+
+    await emit(binary, { message_id: 'msg-exec-media', content: '#ai 含失败截图的仅执行任务 [图片消息](mediaId=@img-fail)' })
+    await waitUntil(async () => {
+      const current: any = await worker.request('bridge.state')
+      return current.jobs.some((item: any) => item.message === 'msg-exec-media' && item.status === 'executed')
+    })
+    const sendsAfterMedia = (await readFile(binary + '.send', 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    const mediaSend = sendsAfterMedia.find(item => item.text.includes('含失败截图的仅执行任务'))
+    assert.ok(mediaSend, 'exec media message should be sent to Bot')
+    assert.match(mediaSend.text, /不要要求钉钉发送人回复/)
+    assert.ok(!mediaSend.text.includes('请对方重新发送'), 'exec media-error note must not ask DingTalk sender to resend')
+
+    await worker.request('bridge.simulate', { ruleId: 'one', content: '#ai 本地模拟仅执行' })
+    let simState: any
+    await waitUntil(async () => {
+      simState = await worker.request('bridge.state')
+      const simJob = simState.jobs.find((item: any) => item.simulated === true)
+      return simJob?.status === 'review'
+    })
+    const simJob = simState.jobs.find((item: any) => item.simulated === true)
+    assert.equal(simJob.execOnly, true)
+    const approved: any = await worker.request('bridge.approve', { id: simJob.id, answer: simJob.answer })
+    assert.equal(approved.jobs.find((item: any) => item.id === simJob.id)?.status, 'simulated')
+    assert.equal(await readFile(binary + '.reply', 'utf8').catch(() => ''), '', 'simulated exec approval never sends to DingTalk')
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('hot-switching rule mode preserves execOnly authority and syncs execOnly on exec recovery', async () => {
+  const { directory, binary } = await createFeatureFixture()
+  const host = mockHost({ storage: { config: baseConfig(binary, [rule({ mode: 'exec', name: '仅执行规则' })]) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('bridge.start')
+    await waitUntil(async () => {
+      const state: any = await worker.request('bridge.state')
+      return state.running && state.listeners.one === 'ready'
+    })
+    await writeFile(binary + '.delay', '2500')
+    await emit(binary, { message_id: 'msg-blocker', sender_open_dingtalk_id: 'bob', sender: 'Bob', content: '#ai 第一条占位任务' })
+    await delay(150)
+    await emit(binary, { message_id: 'msg-queued-exec', sender_open_dingtalk_id: 'alice', sender: 'Alice', content: '#ai 第二条排队中的仅执行任务' })
+    let queuedState: any
+    await waitUntil(async () => {
+      queuedState = await worker.request('bridge.state')
+      return queuedState.jobs.some((item: any) => item.message === 'msg-blocker' && item.status === 'working') &&
+        queuedState.jobs.some((item: any) => item.message === 'msg-queued-exec' && item.status === 'queued')
+    })
+    await worker.request('bridge.save', {
+      ...queuedState.config,
+      rules: [{ ...queuedState.config.rules[0], mode: 'auto' }]
+    })
+    await writeFile(binary + '.delay', '10')
+    let doneState: any
+    await waitUntil(async () => {
+      doneState = await worker.request('bridge.state')
+      const job = doneState.jobs.find((item: any) => item.message === 'msg-queued-exec')
+      return job?.status === 'executed'
+    })
+    const queuedExecJob = doneState.jobs.find((item: any) => item.message === 'msg-queued-exec')
+    assert.equal(queuedExecJob.execOnly, true)
+    assert.equal(queuedExecJob.auto, undefined)
+    assert.equal(await readFile(binary + '.reply', 'utf8').catch(() => ''), '', 'exec job queued before hot-save to auto must never send to DingTalk')
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -224,7 +328,7 @@ test('autoStart restores listeners and an unexpected listener exit reconnects wi
     assert.match((await worker.request('bridge.state') as any).notice, /监听已连接/)
   } finally {
     await worker.deactivate()
-    await rm(directory, { recursive: true, force: true })
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -308,7 +412,169 @@ test('cancel keeps listener running, retry regenerates answers, openChat targets
     assert.ok(failedJob.error.includes('已隐藏'))
   } finally {
     await worker.deactivate()
-    await rm(directory, { recursive: true, force: true })
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('direct scope uses the o2o consume listener and regex triggers keep full text', async () => {
+  const { directory, binary } = await createFeatureFixture()
+  const host = mockHost({ storage: { config: baseConfig(binary, [
+    rule({ id: 'direct', name: '指定单聊正则', kind: 'direct', targets: ['alice'], matchMode: 'regex', prefix: '\\bbug\\d*', mode: 'review' })
+  ]) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('bridge.start')
+    await waitUntil(async () => {
+      const state: any = await worker.request('bridge.state')
+      return state.running && state.listeners.direct === 'ready'
+    })
+    const listenerArgs = JSON.parse((await readFile(binary + '.listeners', 'utf8')).trim().split('\n')[0]) as string[]
+    assert.equal(listenerArgs[listenerArgs.indexOf('event') + 1], 'consume')
+    assert.ok(listenerArgs.includes('user_im_message_receive_o2o'))
+    assert.equal(listenerArgs[listenerArgs.indexOf('--open-dingtalk-id') + 1], 'alice')
+    assert.ok(listenerArgs.includes('--flatten'))
+    assert.equal(listenerArgs[listenerArgs.indexOf('--format') + 1], 'ndjson')
+
+    await emit(binary, {
+      type: 'user_im_message_receive_o2o', message_id: 'msg-direct-1',
+      conversation_id: 'direct-alice', sender_open_dingtalk_id: 'alice',
+      content: 'bug1789 咱们做的只留5个选项'
+    })
+    await waitUntil(async () => {
+      const state: any = await worker.request('bridge.state')
+      return state.jobs.some((job: any) => job.message === 'msg-direct-1' && job.status === 'review')
+    })
+    const state: any = await worker.request('bridge.state')
+    const job = state.jobs.find((item: any) => item.message === 'msg-direct-1')
+    assert.equal(job.question, 'bug1789 咱们做的只留5个选项')
+    assert.equal(job.sender, 'alice')
+
+    await emit(binary, { message_id: 'msg-direct-group', content: 'bug1789 群里消息' })
+    await waitUntil(async () => {
+      const current: any = await worker.request('bridge.state')
+      return (current.diagnostics || []).some((entry: any) => entry.messageId === 'msg-direct-group')
+    })
+    await emit(binary, {
+      type: 'user_im_message_receive_o2o', message_id: 'msg-direct-other', sender: 'Bob',
+      conversation_id: 'direct-bob', sender_open_dingtalk_id: 'bob', content: 'bug1789 其他人'
+    })
+    await waitUntil(async () => {
+      const current: any = await worker.request('bridge.state')
+      return (current.diagnostics || []).some((entry: any) => entry.messageId === 'msg-direct-other')
+    })
+    const final: any = await worker.request('bridge.state')
+    assert.equal(final.jobs.filter((item: any) => item.message.startsWith('msg-direct')).length, 1)
+    assert.ok(final.diagnostics.some((entry: any) => entry.reason.includes('会话或发送人不在监听范围')))
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('real-world dual rules: direct bug triage auto-replies while group release-list executes without DingTalk reply', async () => {
+  const { directory, binary } = await createFeatureFixture()
+  const host = mockHost({ storage: { config: baseConfig(binary, [
+    rule({
+      id: 'bug', name: '测试反馈 · Bug 排查', kind: 'direct', targets: ['tester-a', 'tester-b'],
+      bot: 'BugBot', matchMode: 'contains', prefix: 'bug, 看下, 报错, DHRVI-',
+      allowedSenders: '', mode: 'auto', sessionMode: 'continuous'
+    }),
+    rule({
+      id: 'release', name: '周四发布 · 发版任务清单', kind: 'group', targets: ['cid-dev'],
+      bot: 'ReleaseBot', matchMode: 'contains', prefix: '本周发版任务, 本周要发版任务',
+      allowedSenders: 'sonia', mode: 'exec', sessionMode: 'single'
+    })
+  ]) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('bridge.start')
+    await waitUntil(async () => {
+      const state: any = await worker.request('bridge.state')
+      return state.running && state.listeners.bug === 'ready' && state.listeners.release === 'ready'
+    })
+    const listeners = (await readFile(binary + '.listeners', 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[])
+    assert.equal(listeners.length, 3, 'two o2o direct listeners plus one group listener')
+    assert.equal(listeners.filter(args => args.includes('user_im_message_receive_o2o')).length, 2)
+    assert.equal(listeners.filter(args => args.includes('+listen-im') && args.includes('cid-dev')).length, 1)
+
+    // 1. Noise and out-of-scope events should be ignored cleanly
+    await emit(binary, {
+      type: 'user_im_message_receive_o2o', message_id: 'msg-mail-noise',
+      conversation_id: 'dm-mail', sender_open_dingtalk_id: 'mail-helper', sender: '邮箱助手',
+      content: 'JIRA bug 通知'
+    })
+    await emit(binary, {
+      type: 'user_im_message_receive_group', message_id: 'msg-tester-in-group',
+      conversation_id: 'cid-dev', sender_open_dingtalk_id: 'tester-b', sender: 'Tester B',
+      content: 'bug1789 群里讨论一下'
+    })
+    await emit(binary, {
+      type: 'user_im_message_receive_group', message_id: 'msg-other-release',
+      conversation_id: 'cid-dev', sender_open_dingtalk_id: 'other-user', sender: 'Other',
+      content: '本周发版任务：假冒消息'
+    })
+
+    // 2. Direct bug report: prior context + glued bug1789 merges via lookback and triggers auto reply + ack emoji
+    await emit(binary, {
+      type: 'user_im_message_receive_o2o', message_id: 'msg-bug-ctx',
+      conversation_id: 'dm-tester-b', sender_open_dingtalk_id: 'tester-b', sender: 'Tester B',
+      content: '绩效配置页面这边'
+    })
+    await emit(binary, {
+      type: 'user_im_message_receive_o2o', message_id: 'msg-bug-1789',
+      conversation_id: 'dm-tester-b', sender_open_dingtalk_id: 'tester-b', sender: 'Tester B',
+      content: 'bug1789咱们做的只留5个选项'
+    })
+
+    // 3. Group release list from the release sender: executes without DingTalk reply or ack emoji
+    await emit(binary, {
+      type: 'user_im_message_receive_group', message_id: 'msg-release-list',
+      conversation_id: 'cid-dev', sender_open_dingtalk_id: 'sonia', sender: 'Release Owner',
+      content: '本周发版任务：\n1. DHRVI-2100 薪资导出'
+    })
+
+    await waitUntil(async () => {
+      const state: any = await worker.request('bridge.state')
+      const bugJob = state.jobs.find((job: any) => job.message === 'msg-bug-1789')
+      const relJob = state.jobs.find((job: any) => job.message === 'msg-release-list')
+      return bugJob?.status === 'sent' && relJob?.status === 'executed'
+    })
+
+    // 4. Subsequent unrelated group message after release job is flushed should be ignored by prefix
+    await emit(binary, {
+      type: 'user_im_message_receive_group', message_id: 'msg-sonia-other',
+      conversation_id: 'cid-dev', sender_open_dingtalk_id: 'sonia', sender: 'Release Owner',
+      content: '@Jacky Luo http://example.local/browse/OEII-47 这个任务你要合并下代码'
+    })
+    await waitUntil(async () => {
+      const current: any = await worker.request('bridge.state')
+      return (current.diagnostics || []).some((entry: any) => entry.messageId === 'msg-sonia-other')
+    })
+
+    const state: any = await worker.request('bridge.state')
+    assert.equal(state.jobs.length, 2, 'only the two real matching messages create jobs')
+    const bugJob = state.jobs.find((job: any) => job.message === 'msg-bug-1789')
+    const relJob = state.jobs.find((job: any) => job.message === 'msg-release-list')
+    assert.match(bugJob.question, /绩效配置页面这边/)
+    assert.match(bugJob.question, /bug1789咱们做的只留5个选项/)
+    assert.deepEqual(bugJob.sourceMessageIds, ['msg-bug-ctx', 'msg-bug-1789'])
+    assert.equal(relJob.question, '本周发版任务：\n1. DHRVI-2100 薪资导出')
+    assert.equal(relJob.execOnly, true)
+
+    const replies = (await readFile(binary + '.reply', 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(replies.length, 1, 'only the auto bug rule sends a DingTalk reply')
+    assert.ok(replies[0].args.includes('msg-bug-1789'))
+
+    const acks = (await readFile(binary + '.ack', 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[])
+    assert.equal(acks.length, 1, 'only the auto bug rule adds an ack reaction; exec rule never does')
+    assert.ok(acks[0].includes('msg-bug-1789'))
+
+    assert.ok(state.diagnostics.some((entry: any) => entry.messageId === 'msg-sonia-other' && entry.reason.includes('触发前缀')))
+    assert.ok(state.diagnostics.some((entry: any) => entry.messageId === 'msg-other-release' && entry.reason.includes('白名单')))
+    assert.ok(state.diagnostics.some((entry: any) => entry.messageId === 'msg-mail-noise' && entry.reason.includes('监听范围')))
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -324,6 +590,6 @@ test('inspect surfaces expired DWS login state for the selected profile', async 
     assert.match(result.profiles[0].authMessage, /dws auth login/)
   } finally {
     await worker.deactivate()
-    await rm(directory, { recursive: true, force: true })
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

@@ -46,8 +46,59 @@ export function parsePrefixes(value) {
 }
 
 export const MAX_PREFIXES = 20
+export const MAX_TARGETS = 20
 export const MAX_REPLY_PROMPT_CHARS = 1000
 const AI_REPLY_PREFIX = '【AI助手回复，非本人】'
+
+export function scopeCategory(kind) {
+  if (kind === 'group' || kind === 'all-group') return 'group'
+  if (kind === 'direct' || kind === 'all-direct') return 'direct'
+  if (kind === 'at-me') return 'at-me'
+  if (kind === 'sender') return 'sender'
+  return 'group'
+}
+
+export function switchScopeCategory(rule, category) {
+  if (!rule || scopeCategory(rule.kind) === category) return {}
+  const nextKind = category === 'group'
+    ? 'group'
+    : category === 'direct'
+      ? 'direct'
+      : category === 'at-me'
+        ? 'at-me'
+        : ''
+  if (!nextKind) return {}
+  const isRegexMode = rule.matchMode === 'regex'
+  const currentPrefixes = isRegexMode ? [] : parsePrefixes(rule.prefix)
+  const isDefaultAi = !isRegexMode && currentPrefixes.length === 1 && currentPrefixes[0].toLowerCase() === '#ai'
+  const targets = rule.kind === 'sender' && nextKind === 'direct' ? [...(rule.targets || [])] : []
+  return {
+    kind: nextKind,
+    targets,
+    ...(nextKind === 'direct' ? { allowedSenders: '' } : {}),
+    ...(nextKind === 'at-me' && isDefaultAi
+      ? { prefix: '' }
+      : !isRegexMode && nextKind !== 'at-me' && !currentPrefixes.length
+        ? { prefix: '#ai ' }
+        : {})
+  }
+}
+
+export function switchScopeTargetMode(rule, nextKind) {
+  if (!rule || nextKind === rule.kind) return {}
+  if (nextKind === 'group' || nextKind === 'all-group') {
+    return { kind: nextKind, targets: [] }
+  }
+  if (nextKind === 'all-direct') {
+    return { kind: 'all-direct', targets: [], allowedSenders: '' }
+  }
+  if (nextKind === 'direct') {
+    const legacyAllow = rule.kind === 'all-direct' ? ids(rule.allowedSenders) : []
+    const targets = legacyAllow.length > 0 && legacyAllow.length <= MAX_TARGETS ? legacyAllow : []
+    return { kind: 'direct', targets, allowedSenders: '' }
+  }
+  return {}
+}
 
 export function normalizePrefixText(value) {
   return parsePrefixes(value).join(', ')
@@ -67,27 +118,73 @@ export function duplicateRule(rule, newId) {
   }
 }
 
+const REGEX_LITERAL_RE = /^\/([\s\S]+)\/([a-z]*)$/
+const ALLOWED_REGEX_FLAGS = /^[imsu]*$/
+const CHAR_CLASS_RE = /\[(?:\\.|[^\]\\])*\]/g
+const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/
+
+export function validateTriggerRegex(raw) {
+  const source = typeof raw === 'string' ? raw.trim() : ''
+  if (!source) return ''
+  let pattern = source
+  let flags = 'i'
+  const literal = source.match(REGEX_LITERAL_RE)
+  if (literal) {
+    pattern = literal[1]
+    const rawFlags = literal[2]
+    if (!ALLOWED_REGEX_FLAGS.test(rawFlags)) {
+      return '正则仅支持 i / m / s / u 标志（不要使用 g / y）。'
+    }
+    flags = [...new Set(rawFlags.split(''))].join('')
+  }
+  if (NESTED_QUANTIFIER_RE.test(pattern.replace(CHAR_CLASS_RE, '[]'))) {
+    return '正则表达式包含嵌套量词，存在回溯性能风险，请简化表达式。'
+  }
+  let regex
+  try {
+    regex = new RegExp(pattern, flags)
+  } catch {
+    return '正则表达式语法无效。'
+  }
+  if (regex.test('')) {
+    return '正则表达式不能匹配空字符串。'
+  }
+  return ''
+}
+
 export function validateRuleDraft(rule) {
   const issues = []
   if (!rule) return issues
-  const prefixes = parsePrefixes(rule.prefix || '')
+  const matchMode = rule.matchMode ?? 'prefix'
+  const rawPrefix = String(rule.prefix || '')
+  const isRegex = matchMode === 'regex'
+  const prefixes = isRegex ? [] : parsePrefixes(rawPrefix)
   if (rule.enabled) {
     if (!String(rule.name || '').trim()) issues.push('请填写规则名称。')
     if (!String(rule.bot || '').trim()) issues.push('请选择或手动填写 Orca Bot。')
     if (rule.kind === 'group' && !(rule.targets || []).length) issues.push('指定群聊规则请至少选择一个群。')
+    if (rule.kind === 'direct' && !(rule.targets || []).length) issues.push('指定单聊规则请至少选择一位联系人。')
     if (rule.kind === 'sender' && !(rule.targets || []).length) issues.push('指定发送人规则请至少选择一位联系人。')
-    if (rule.kind !== 'at-me' && !prefixes.length) issues.push('该监听范围请至少填写一个触发前缀。')
+    if (rule.kind !== 'at-me') {
+      if (isRegex && !rawPrefix.trim()) issues.push('该监听范围请填写触发正则。')
+      if (!isRegex && !prefixes.length) issues.push('该监听范围请至少填写一个触发前缀。')
+    }
   }
-  const rawPrefix = String(rule.prefix || '')
-  if (rawPrefix.length > 256) issues.push('触发前缀过长（最多 256 字）。')
-  if (prefixes.length > MAX_PREFIXES) issues.push(`触发前缀最多 ${MAX_PREFIXES} 个（当前 ${prefixes.length} 个）。`)
-  if (rawPrefix.trim().startsWith(AI_REPLY_PREFIX) || prefixes.some(trigger => trigger.startsWith(AI_REPLY_PREFIX))) {
-    issues.push('触发前缀不能使用 AI 回复标记。')
+  if (rawPrefix.length > 256) issues.push(isRegex ? '触发正则过长（最多 256 字）。' : '触发前缀过长（最多 256 字）。')
+  if (isRegex) {
+    if (rawPrefix.includes(AI_REPLY_PREFIX)) issues.push('触发正则不能使用 AI 回复标记。')
+    const regexError = validateTriggerRegex(rawPrefix)
+    if (regexError) issues.push(regexError)
+  } else {
+    if (prefixes.length > MAX_PREFIXES) issues.push(`触发前缀最多 ${MAX_PREFIXES} 个（当前 ${prefixes.length} 个）。`)
+    if (rawPrefix.trim().startsWith(AI_REPLY_PREFIX) || prefixes.some(trigger => trigger.startsWith(AI_REPLY_PREFIX))) {
+      issues.push('触发前缀不能使用 AI 回复标记。')
+    }
   }
   if (String(rule.replyPrompt || '').length > MAX_REPLY_PROMPT_CHARS) {
     issues.push(`回复要求不能超过 ${MAX_REPLY_PROMPT_CHARS} 字。`)
   }
-  if (rule.matchMode !== undefined && !['prefix', 'contains'].includes(rule.matchMode)) {
+  if (rule.matchMode !== undefined && !['prefix', 'contains', 'regex'].includes(rule.matchMode)) {
     issues.push('触发词匹配方式无效。')
   }
   return issues

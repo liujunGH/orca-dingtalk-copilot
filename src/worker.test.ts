@@ -376,3 +376,111 @@ test('bridge.state and bridge.jobs omit undefined properties for strict JSON tra
     await worker.deactivate()
   }
 })
+
+test('syncResult rejects send/storage/auto unknown jobs and syncs execOnly when rule is switched to exec', async () => {
+  const { directory, binary } = await createDelayedFixture(10)
+  const execRule = {
+    id: 'r1', name: '切换为仅执行', enabled: true, kind: 'group', targets: ['cid'],
+    bot: 'Bot', prefix: '#ai ', allowedSenders: '', mode: 'exec', sessionMode: 'single', replyPrompt: ''
+  }
+  const nowIso = new Date().toISOString()
+  const host = mockHost({
+    storage: {
+      config: baseConfig(binary, [execRule]),
+      runtime: {
+        jobs: [
+          {
+            id: 'unk-send-auto', ruleId: 'r1', ruleName: '规则', bot: 'Bot', profile: 'corp:user',
+            conversation: 'cid', sender: 'alice', message: 'm1', question: 'q1', answer: 'draft',
+            status: 'unknown', errorStage: 'send', auto: true, sessionChat: 'chat', requestId: 'req',
+            createdAt: nowIso
+          },
+          {
+            id: 'unk-storage', ruleId: 'r1', ruleName: '规则', bot: 'Bot', profile: 'corp:user',
+            conversation: 'cid', sender: 'alice', message: 'm2', question: 'q2', answer: 'draft',
+            status: 'unknown', errorStage: 'storage', sessionChat: 'chat', requestId: 'req',
+            createdAt: nowIso
+          },
+          {
+            id: 'unk-auto-only', ruleId: 'r1', ruleName: '规则', bot: 'Bot', profile: 'corp:user',
+            conversation: 'cid', sender: 'alice', message: 'm3', question: 'q3', answer: 'draft',
+            status: 'unknown', auto: true, sessionChat: 'chat', requestId: 'req',
+            createdAt: nowIso
+          },
+          {
+            id: 'unk-timeout', ruleId: 'r1', ruleName: '规则', bot: 'Bot', profile: 'corp:user',
+            conversation: 'cid', sender: 'alice', message: 'm4', question: 'q4', answer: '',
+            status: 'unknown', errorStage: 'timeout', sessionChat: 'chat', requestId: 'req',
+            createdAt: nowIso
+          }
+        ],
+        sessions: {},
+        seen: []
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    for (const id of ['unk-send-auto', 'unk-storage', 'unk-auto-only']) {
+      let rejected = false
+      try { await worker.request('bridge.syncResult', { id }) } catch { rejected = true }
+      assert.equal(rejected, true, `syncResult must reject ${id}`)
+    }
+    const beforeState: any = await worker.request('bridge.state')
+    assert.equal(beforeState.autoUsageToday, 2, 'rejected syncResult must preserve autoUsageToday')
+    assert.equal(beforeState.jobs.find((job: any) => job.id === 'unk-send-auto')?.auto, true)
+
+    const synced: any = await worker.request('bridge.syncResult', { id: 'unk-timeout' })
+    const syncedJob = synced.jobs.find((job: any) => job.id === 'unk-timeout')
+    assert.equal(syncedJob.status, 'executed')
+    assert.equal(syncedJob.execOnly, true, 'syncResult under exec rule must set execOnly = true')
+    assert.equal(syncedJob.answer, 'fixture answer')
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('retryJob keeps answer as string so reloading while queued or working preserves the job', async () => {
+  const { directory, binary } = await createDelayedFixture(1500)
+  const retryRule = {
+    id: 'r1', name: '重试规则', enabled: true, kind: 'group', targets: ['cid'],
+    bot: 'Bot', prefix: '#ai ', allowedSenders: '', mode: 'review', sessionMode: 'single', replyPrompt: ''
+  }
+  const host = mockHost({
+    storage: {
+      config: baseConfig(binary, [retryRule]),
+      runtime: {
+        jobs: [{
+          id: 'retry-persist', ruleId: 'r1', ruleName: '重试规则', bot: 'Bot', profile: 'corp:user',
+          conversation: 'cid', sender: 'alice', message: 'm1', question: 'q1', answer: 'old answer',
+          status: 'review', createdAt: new Date().toISOString()
+        }],
+        sessions: {},
+        seen: []
+      }
+    }
+  })
+  const worker1 = await mountWorker(main, { host })
+  try {
+    const retried: any = await worker1.request('bridge.retryJob', { id: 'retry-persist' })
+    const job = retried.jobs.find((item: any) => item.id === 'retry-persist')
+    assert.equal(typeof job.answer, 'string')
+    assert.equal(job.answer, '')
+    const storedJob = (host.data().storage as Record<string, any>)['job.retry-persist']
+    assert.equal(typeof storedJob?.answer, 'string', 'persisted retried job must keep string answer')
+  } finally {
+    await worker1.deactivate()
+  }
+  const worker2 = await mountWorker(main, { host })
+  try {
+    const reloaded: any = await worker2.request('bridge.state')
+    const recovered = reloaded.jobs.find((item: any) => item.id === 'retry-persist')
+    assert.ok(recovered, 'retried job must survive reload instead of being dropped by validStoredJob')
+    assert.equal(recovered.status, 'unknown')
+  } finally {
+    await worker2.deactivate()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+

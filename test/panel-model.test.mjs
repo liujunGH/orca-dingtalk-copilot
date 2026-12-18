@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   reorderRules, ids, mergeOptions, accountRules, pruneLabels, parsePrefixes,
-  normalizePrefixText, removePrefix, duplicateRule, validateRuleDraft, profileWarning
+  normalizePrefixText, removePrefix, duplicateRule, validateTriggerRegex, validateRuleDraft,
+  profileWarning, scopeCategory, switchScopeCategory, switchScopeTargetMode
 } from '../panel/model.mjs'
 
 const rules = ['a', 'b', 'c', 'd'].map(id => ({ id, name: id, enabled: true, targets: [id], allowedSenders: '' }))
@@ -88,6 +89,22 @@ test('validateRuleDraft reports inline issues for enabled rules', () => {
   assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '#ai', replyPrompt: 'a'.repeat(1001) }).some(issue => issue.includes('1000')))
   assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: 'bug', matchMode: 'bad' }).some(issue => issue.includes('匹配方式')))
   assert.deepEqual(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: 'bug', matchMode: 'contains' }), [])
+  assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', kind: 'direct', targets: [], prefix: 'bug' }).some(issue => issue.includes('指定单聊')))
+  assert.deepEqual(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', kind: 'direct', targets: ['alice'], prefix: 'bug' }), [])
+  assert.deepEqual(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '\\bbug\\d*', matchMode: 'regex' }), [])
+  assert.deepEqual(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '/DHRVI-\\d+/i', matchMode: 'regex' }), [])
+  assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '', matchMode: 'regex' }).some(issue => issue.includes('触发正则')))
+  assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '[', matchMode: 'regex' }).some(issue => issue.includes('语法无效')))
+  assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '/foo/g', matchMode: 'regex' }).some(issue => issue.includes('标志')))
+  assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '(a+)+', matchMode: 'regex' }).some(issue => issue.includes('嵌套量词')))
+  assert.ok(validateRuleDraft({ ...rule, enabled: true, name: 'ok', bot: 'Bot', targets: ['g'], prefix: '.*', matchMode: 'regex' }).some(issue => issue.includes('空字符串')))
+  assert.equal(validateTriggerRegex('([+-])+\\d'), '')
+  assert.equal(validateTriggerRegex(''), '')
+  assert.match(validateTriggerRegex('/foo/y'), /标志/)
+  assert.match(validateTriggerRegex('('), /语法无效/)
+  assert.equal(validateTriggerRegex('\\bbug\\d*|本周要?发版任务'), '')
+  assert.equal(validateTriggerRegex('/DHRVI-\\d+/i'), '')
+  assert.deepEqual(validateRuleDraft({ id: 'r', name: 'n', enabled: true, kind: 'direct', targets: ['alice'], bot: 'Bot', prefix: 'bug\\d*', matchMode: 'regex', mode: 'review' }), [])
 })
 
 test('profileWarning picks auth warnings for the active profile', () => {
@@ -117,4 +134,48 @@ test('formatShortTime formats today, yesterday, same-year and past-year timestam
   assert.equal(formatShortTime(new Date(2025, 0, 8, 10, 0, 0), now), '2025/01/08')
   assert.equal(formatShortTime('', now), '')
   assert.equal(formatShortTime('invalid', now), '')
+})
+
+test('scopeCategory and scope transitions cleanly map the 3-category UI and legacy rules', () => {
+  assert.equal(scopeCategory('group'), 'group')
+  assert.equal(scopeCategory('all-group'), 'group')
+  assert.equal(scopeCategory('direct'), 'direct')
+  assert.equal(scopeCategory('all-direct'), 'direct')
+  assert.equal(scopeCategory('at-me'), 'at-me')
+  assert.equal(scopeCategory('sender'), 'sender')
+
+  assert.deepEqual(switchScopeCategory({ kind: 'group', targets: ['g1'], allowedSenders: 'u1', prefix: '#ai ' }, 'group'), {})
+  assert.deepEqual(
+    switchScopeCategory({ kind: 'group', targets: ['g1'], allowedSenders: 'u1', prefix: 'bug', matchMode: 'contains' }, 'direct'),
+    { kind: 'direct', targets: [], allowedSenders: '' }
+  )
+  assert.deepEqual(
+    switchScopeCategory({ kind: 'sender', targets: ['alice', 'bob'], allowedSenders: '', prefix: 'bug', matchMode: 'contains' }, 'direct'),
+    { kind: 'direct', targets: ['alice', 'bob'], allowedSenders: '' }
+  )
+  assert.deepEqual(
+    switchScopeCategory({ kind: 'group', targets: ['g1'], allowedSenders: 'u1', prefix: '#ai ', matchMode: 'prefix' }, 'at-me'),
+    { kind: 'at-me', targets: [], prefix: '' }
+  )
+  assert.deepEqual(
+    switchScopeCategory({ kind: 'at-me', targets: ['g1'], allowedSenders: 'u1', prefix: '', matchMode: 'prefix' }, 'group'),
+    { kind: 'group', targets: [], prefix: '#ai ' }
+  )
+  assert.deepEqual(
+    switchScopeCategory({ kind: 'at-me', targets: [], allowedSenders: '', prefix: '', matchMode: 'regex' }, 'group'),
+    { kind: 'group', targets: [] }
+  )
+
+  assert.deepEqual(switchScopeTargetMode({ kind: 'group', targets: ['g1'], allowedSenders: 'u1' }, 'all-group'), { kind: 'all-group', targets: [] })
+  assert.deepEqual(switchScopeTargetMode({ kind: 'all-group', targets: [], allowedSenders: 'u1' }, 'group'), { kind: 'group', targets: [] })
+  assert.deepEqual(switchScopeTargetMode({ kind: 'direct', targets: ['alice'], allowedSenders: '' }, 'all-direct'), { kind: 'all-direct', targets: [], allowedSenders: '' })
+  assert.deepEqual(
+    switchScopeTargetMode({ kind: 'all-direct', targets: [], allowedSenders: 'alice,bob' }, 'direct'),
+    { kind: 'direct', targets: ['alice', 'bob'], allowedSenders: '' }
+  )
+  const many = Array.from({ length: 21 }, (_, i) => `u${i}`).join(',')
+  assert.deepEqual(
+    switchScopeTargetMode({ kind: 'all-direct', targets: [], allowedSenders: many }, 'direct'),
+    { kind: 'direct', targets: [], allowedSenders: '' }
+  )
 })

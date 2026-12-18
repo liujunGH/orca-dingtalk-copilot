@@ -1,10 +1,10 @@
-export type RuleKind = 'group' | 'all-group' | 'sender' | 'all-direct' | 'at-me'
+export type RuleKind = 'group' | 'all-group' | 'direct' | 'sender' | 'all-direct' | 'at-me'
 export type SessionMode = 'continuous' | 'single'
-export type MatchMode = 'prefix' | 'contains'
+export type MatchMode = 'prefix' | 'contains' | 'regex'
 export type Rule = {
   id: string; name: string; enabled: boolean; kind: RuleKind
   targets: string[]; bot: string; prefix: string; allowedSenders: string
-  mode: 'review' | 'auto'; sessionMode: SessionMode; matchMode: MatchMode; replyPrompt: string
+  mode: 'review' | 'auto' | 'exec'; sessionMode: SessionMode; matchMode: MatchMode; replyPrompt: string
 }
 export type MediaRef = {
   mediaId: string; messageId: string; conversationId: string; label?: string
@@ -21,7 +21,7 @@ export type Job = {
   answer: string; status: string; createdAt: string; historyTrimmed?: boolean
   simulated?: boolean; senderName?: string; conversationName?: string; hasSession?: boolean
   sessionChat?: string; error?: string; errorStage?: string
-  auto?: boolean; autoHeld?: 'cooldown' | 'daily-limit'
+  auto?: boolean; autoHeld?: 'cooldown' | 'daily-limit'; execOnly?: boolean
   sourceMessageIds?: string[]; mediaRefs?: MediaRef[]
   mediaFiles?: string[]; mediaErrors?: string[]
   requestId?: string; manualInterjection?: boolean; reviewNote?: string

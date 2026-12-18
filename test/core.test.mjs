@@ -9,6 +9,7 @@ import {
   matchContent, isBareTrigger, AGGREGATION, aggregationKey, collectLookbackMessages,
   formatCombinedQuestion, pickAnchorMessage, isSubstantiveMessage, extractMediaRefs,
   isDuplicateResend, ackReactionArgs,
+  parseTriggerRegex,
   analyzeTranscript, transcriptBaseline, sessionIsBusy
 } from '../src/core.mjs'
 
@@ -48,6 +49,8 @@ test('configuration migrates legacy targets and validates explicit scopes', () =
   assert.deepEqual(validateConfig({ ...base, rules: [{ ...rule, allowedSenders: '' }] }).rules[0].allowedSenders, '')
   assert.equal(validateConfig({ ...base, rules: [{ ...rule, kind: 'at-me', targets: [], prefix: '' }] }).rules[0].prefix, '')
   assert.deepEqual(validateConfig({ ...base, rules: [{ ...rule, kind: 'sender', targets: ['alice'], allowedSenders: 'ignored' }] }).rules[0].allowedSenders, '')
+  assert.deepEqual(validateConfig({ ...base, rules: [{ ...rule, kind: 'direct', targets: ['alice'], allowedSenders: 'ignored' }] }).rules[0].allowedSenders, '')
+  assert.equal(validateConfig({ ...base, rules: [{ ...rule, kind: 'direct', targets: ['alice'] }] }).rules[0].kind, 'direct')
   assert.equal(validateConfig({ ...base, rules: [{ ...rule, sessionMode: 'single', replyPrompt: '只给结论' }] }).rules[0].replyPrompt, '只给结论')
   assert.equal(validateConfig(base).rules[0].matchMode, 'prefix')
   assert.equal(validateConfig({ ...base, rules: [{ ...rule, matchMode: 'contains' }] }).rules[0].matchMode, 'contains')
@@ -58,6 +61,19 @@ test('configuration migrates legacy targets and validates explicit scopes', () =
   assert.throws(() => validateConfig({ ...base, rules: [rule, rule] }))
   assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, targets: [] }] }), /指定群聊/)
   assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, kind: 'sender', targets: [] }] }), /指定发送人/)
+  assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, kind: 'direct', targets: [] }] }), /指定单聊/)
+  assert.equal(validateConfig({ ...base, rules: [{ ...rule, matchMode: 'regex', prefix: '\\bbug\\d*|本周要?发版任务' }] }).rules[0].prefix, '\\bbug\\d*|本周要?发版任务')
+  assert.equal(validateConfig({ ...base, rules: [{ ...rule, matchMode: 'regex', prefix: '([+-])+\\d' }] }).rules[0].matchMode, 'regex')
+  assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, matchMode: 'regex', prefix: '' }] }), /触发正则/)
+  assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, matchMode: 'regex', prefix: '[' }] }), /语法无效/)
+  assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, matchMode: 'regex', prefix: '/foo/g' }] }), /标志/)
+  assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, matchMode: 'regex', prefix: '.*' }] }), /空字符串/)
+  assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, matchMode: 'regex', prefix: '(a+)+' }] }), /嵌套量词/)
+  assert.deepEqual(parseTriggerRegex('\\bbug\\d*').regex.flags, 'i')
+  assert.equal(parseTriggerRegex('/DHRVI-\\d+/').regex.flags, '')
+  assert.equal(parseTriggerRegex('/DHRVI-\\d+/i').regex.flags, 'i')
+  assert.match(parseTriggerRegex('/foo/g').error, /标志/)
+  assert.match(parseTriggerRegex('(').error, /语法无效/)
   assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, targets: Array.from({ length: 21 }, (_, i) => `cid-${i}`) }] }))
   assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, kind: 'group', prefix: '' }] }))
   assert.throws(() => validateConfig({ ...base, rules: [{ ...rule, kind: 'all-group', prefix: '' }] }))
@@ -131,6 +147,17 @@ test('explicit group, all-group, sender, all-direct and at-me semantics work', (
   assert.equal(acceptEvent(sender, {
     ...event, type: 'user_im_message_receive_user', sender_open_dingtalk_id: 'eve', conversation_id: 'direct-1'
   }), null)
+
+  const direct = { ...rule, kind: 'direct', targets: ['alice'], allowedSenders: '' }
+  assert.equal(acceptEvent(direct, {
+    ...event, type: 'user_im_message_receive_o2o', sender_open_dingtalk_id: 'alice', conversation_id: 'direct-1'
+  }), 'hello')
+  assert.equal(acceptEvent(direct, {
+    ...event, type: 'user_im_message_receive_group', sender_open_dingtalk_id: 'alice', conversation_id: 'cid'
+  }), null)
+  assert.equal(evaluateEvent(direct, {
+    ...event, type: 'user_im_message_receive_o2o', sender_open_dingtalk_id: 'eve', conversation_id: 'direct-1'
+  }).reason, 'scope')
 
   const allDirect = { ...rule, kind: 'all-direct', targets: [], allowedSenders: '' }
   assert.equal(acceptEvent(allDirect, {
@@ -214,8 +241,51 @@ test('wrapped and camelCase events normalize to the DWS field names', () => {
   assert.equal(acceptEvent(rule, { data: JSON.stringify(camel) }), 'hello')
   assert.equal(acceptEvent(rule, { data: camel }), 'hello')
   assert.equal(normalizeEvent({ data: camel }).message_id, 'msg')
+  assert.equal(normalizeEvent({ type: 'event', event_type: 'user_im_message_receive_o2o', data: JSON.stringify({ ...camel, type: undefined }) }).type, 'user_im_message_receive_o2o')
   assert.equal(unwrapEvent({ data: '{"type":"wrapped"}' }).type, 'wrapped')
   assert.equal(jobKey('a', camel), jobKey('a', event))
+})
+
+test('real-world bug triage direct rule and release-list exec group rule match expected messages only', () => {
+  const bugRule = {
+    id: 'bug', name: '测试反馈 · Bug 排查', enabled: true, kind: 'direct', targets: ['tester-a', 'tester-b'],
+    bot: '测试问题排查', prefix: 'bug, 问题, 排查, 报错, 异常, 缺陷, 修复, 确认, 看下, 优化, 查下, DHRVI-',
+    allowedSenders: '', mode: 'auto', sessionMode: 'continuous', matchMode: 'contains', replyPrompt: ''
+  }
+  const directEvent = (overrides = {}) => ({
+    type: 'user_im_message_receive_o2o', message_id: 'm1', conversation_id: 'dm-tester-b',
+    sender_open_dingtalk_id: 'tester-b', content: 'bug1789咱们做的只留5个选项', ...overrides
+  })
+  const hit1 = evaluateEvent(bugRule, directEvent())
+  assert.equal(hit1.matched, true)
+  assert.equal(hit1.bare, false)
+  assert.equal(hit1.accepted, 'bug1789咱们做的只留5个选项')
+
+  const hitImg = evaluateEvent(bugRule, directEvent({ content: '[图片消息](mediaId=@img1)bug1789 咱们做的只留5个选项' }))
+  assert.equal(hitImg.matched, true)
+  assert.equal(hitImg.accepted, '[图片]bug1789 咱们做的只留5个选项')
+
+  assert.equal(evaluateEvent(bugRule, directEvent({ content: 'DHRVI-2056 帮看下' })).matched, true)
+  assert.equal(evaluateEvent(bugRule, directEvent({ content: 'debug 一下' })).reason, 'prefix')
+  assert.equal(evaluateEvent(bugRule, directEvent({ content: 'bugfix 一下' })).reason, 'prefix')
+  assert.equal(evaluateEvent(bugRule, directEvent({ type: 'user_im_message_receive_group', conversation_id: 'cid-dev' })).reason, 'type')
+  assert.equal(evaluateEvent(bugRule, directEvent({ sender_open_dingtalk_id: 'mail-helper', content: 'JIRA bug 更新通知' })).reason, 'scope')
+  assert.equal(evaluateEvent(bugRule, directEvent({ content: '【AI助手回复，非本人】\nbug1789 已排查' })).reason, 'ai-tag')
+
+  const releaseRule = {
+    id: 'rel', name: '周四发布 · 发版任务清单', enabled: true, kind: 'group', targets: ['cid-dev'],
+    bot: '周四发布合并', prefix: '本周发版任务, 本周要发版任务',
+    allowedSenders: 'sonia', mode: 'exec', sessionMode: 'single', matchMode: 'contains', replyPrompt: ''
+  }
+  const groupEvent = (overrides = {}) => ({
+    type: 'user_im_message_receive_group', message_id: 'm2', conversation_id: 'cid-dev',
+    sender_open_dingtalk_id: 'sonia', content: '本周发版任务：\n1. DHRVI-2100 薪资导出', ...overrides
+  })
+  assert.equal(evaluateEvent(releaseRule, groupEvent()).matched, true)
+  assert.equal(evaluateEvent(releaseRule, groupEvent({ content: '本周要发版任务 如下' })).matched, true)
+  assert.equal(evaluateEvent(releaseRule, groupEvent({ content: '@Jacky Luo http://example.local/browse/OEII-47 这个任务你要合并下代码' })).reason, 'prefix')
+  assert.equal(evaluateEvent(releaseRule, groupEvent({ sender_open_dingtalk_id: 'other-user' })).reason, 'whitelist')
+  assert.equal(evaluateEvent(releaseRule, groupEvent({ conversation_id: 'cid-other' })).reason, 'scope')
 })
 
 test('scopes create listeners per target and share identical scopes', () => {
@@ -223,11 +293,12 @@ test('scopes create listeners per target and share identical scopes', () => {
   const sharing = { ...multi, id: 'two', targets: ['cid'], bot: 'Other' }
   const allGroup = { ...rule, id: 'allg', kind: 'all-group', targets: [], allowedSenders: '' }
   const sender = { ...rule, id: 'send', kind: 'sender', targets: ['alice', 'bob'], allowedSenders: '' }
+  const directPeer = { ...rule, id: 'peer', kind: 'direct', targets: ['alice', 'bob'], allowedSenders: '' }
   const allDirect = { ...rule, id: 'direct', kind: 'all-direct', targets: [], allowedSenders: '' }
   const atMe = { ...rule, id: 'at', kind: 'at-me', targets: ['cid'], prefix: '', allowedSenders: '' }
-  const groups = groupRulesByScope([multi, sharing, allGroup, sender, allDirect, atMe])
+  const groups = groupRulesByScope([multi, sharing, allGroup, sender, directPeer, allDirect, atMe])
 
-  assert.equal(groups.length, 7)
+  assert.equal(groups.length, 9)
   const cid = groups.find(group => group.key === 'group:cid')
   const cid2 = groups.find(group => group.key === 'group:cid2')
   assert.deepEqual(cid.ruleIds, ['one', 'two'])
@@ -251,10 +322,17 @@ test('scopes create listeners per target and share identical scopes', () => {
   assert.equal(directArgs[directArgs.indexOf('--kind') + 1], 'all-direct')
   assert.ok(!directArgs.includes('--open-dingtalk-id'))
 
+  const peerArgs = listenerArgs({ profile: 'corp:user' }, { listenKind: 'direct', target: 'alice' })
+  assert.deepEqual(peerArgs, [
+    '--profile', 'corp:user', 'event', 'consume', 'user_im_message_receive_o2o',
+    '--open-dingtalk-id', 'alice', '--flatten', '--format', 'ndjson'
+  ])
+
   const atArgs = listenerArgs({ profile: 'corp:user' }, groups.find(group => group.key === 'at-me'))
   assert.equal(atArgs[atArgs.indexOf('--kind') + 1], 'at-me')
   assert.deepEqual(scopesForRule(allGroup).map(scope => scope.key), ['all-group'])
   assert.deepEqual(scopesForRule(sender).map(scope => scope.key), ['sender:alice', 'sender:bob'])
+  assert.deepEqual(scopesForRule(directPeer).map(scope => scope.key), ['direct:alice', 'direct:bob'])
 })
 
 test('simulation events cover all explicit scopes and never bypass validation', () => {
@@ -282,6 +360,14 @@ test('simulation events cover all explicit scopes and never bypass validation', 
   const allDirect = buildSimulationEvent({ ...rule, kind: 'all-direct', targets: [], allowedSenders: '' }, 'hello')
   assert.equal(allDirect.type, 'user_im_message_receive_o2o_all')
 
+  const directPeer = { ...rule, kind: 'direct', targets: ['alice', 'bob'], allowedSenders: '' }
+  const directEvent = buildSimulationEvent(directPeer, 'hello')
+  assert.equal(directEvent.type, 'user_im_message_receive_o2o')
+  assert.equal(directEvent.sender_open_dingtalk_id, 'alice')
+  assert.equal(directEvent.conversation_id, 'sim-direct-one')
+  assert.equal(acceptEvent(directPeer, directEvent), 'hello')
+  assert.throws(() => buildSimulationEvent({ ...directPeer, targets: [] }, 'hello'), /指定单聊/)
+
   const atMe = buildSimulationEvent({ ...rule, kind: 'at-me', targets: ['cid'], prefix: '', allowedSenders: '' }, 'hello')
   assert.equal(atMe.type, 'user_im_message_receive_at')
   assert.equal(atMe.conversation_id, 'sim-group-one')
@@ -304,7 +390,10 @@ test('contains matching works across all scopes, keeps full text and avoids part
   assert.equal(matchContent(contains, '请帮看下这个问题').question, '请帮看下这个问题')
   assert.equal(matchContent(contains, '请帮看下这个问题').bare, false)
   assert.equal(matchContent(contains, 'debug 一下').matched, false)
-  assert.equal(matchContent(contains, 'bug111').matched, false)
+  assert.equal(matchContent(contains, 'bugfix 一下').matched, false)
+  assert.equal(matchContent(contains, '123bug').matched, false)
+  assert.equal(matchContent(contains, 'bug1789 咱们做的只留5个选项').matched, true)
+  assert.equal(matchContent({ ...contains, prefix: 'v1' }, 'v12 升级').matched, false)
   assert.equal(matchContent(contains, '这是 DHRVI-2056 的截图').matched, true)
   assert.equal(matchContent(contains, 'BUG 什么意思').matched, true)
   assert.equal(matchContent(contains, '[图片消息](mediaId=@abc) 看下').question, '[图片] 看下')
@@ -330,6 +419,53 @@ test('contains matching works across all scopes, keeps full text and avoids part
   assert.equal(evaluateEvent(atMeContains, {
     ...event, type: 'user_im_message_receive_at', content: '@Alice 帮我看下'
   }).matched, true)
+})
+
+test('regex triggers match masked content, keep full text and support simulation', () => {
+  const regexRule = { ...rule, matchMode: 'regex', prefix: '\\bbug\\d*|本周要?发版任务' }
+  const hit = matchContent(regexRule, 'Tester: bug1789 咱们做的只留5个选项')
+  assert.equal(hit.matched, true)
+  assert.equal(hit.question, 'Tester: bug1789 咱们做的只留5个选项')
+  assert.equal(hit.bare, false)
+  assert.equal(matchContent(regexRule, '普通聊天').matched, false)
+  assert.equal(matchContent(regexRule, 'BUG111 复现').matched, true)
+  assert.equal(matchContent({ ...regexRule, prefix: '/DHRVI-\\d+/' }, 'dhRVI-12').matched, false)
+  assert.equal(matchContent({ ...regexRule, prefix: '/DHRVI-\\d+/i' }, 'dhRVI-12').matched, true)
+  assert.equal(matchContent({ ...regexRule, prefix: '看下' }, '[图片消息](mediaId=@abc) 看下').question, '[图片] 看下')
+  assert.equal(matchContent(regexRule, 'bug1789').bare, true)
+  assert.equal(isBareTrigger('bug1789', regexRule.prefix, 'regex'), true)
+  assert.equal(isBareTrigger('bug1789 详情', regexRule.prefix, 'regex'), false)
+  assert.equal(evaluateEvent(regexRule, { ...event, content: '【AI助手回复，非本人】\nbug1789 循环' }).reason, 'ai-tag')
+
+  const sim = buildSimulationEvent(regexRule, '本周发版任务 清单')
+  assert.equal(sim.content, '本周发版任务 清单')
+  assert.equal(sim.simulated, true)
+  assert.throws(() => buildSimulationEvent(regexRule, '普通消息'), /未命中正则/)
+  const atMe = { ...rule, kind: 'at-me', targets: [], prefix: '', allowedSenders: '', matchMode: 'regex' }
+  assert.equal(acceptEvent(atMe, { ...event, type: 'user_im_message_receive_at', content: '请处理' }), '请处理')
+  assert.throws(() => buildSimulationEvent({ ...atMe, matchMode: 'regex', prefix: 'y' }, 'x'), /未命中正则/)
+
+  const directRegex = { ...regexRule, kind: 'direct', targets: ['alice'], allowedSenders: '' }
+  assert.equal(evaluateEvent(directRegex, {
+    ...event, type: 'user_im_message_receive_o2o', sender_open_dingtalk_id: 'alice',
+    conversation_id: 'direct-1', content: 'bug1789 详情'
+  }).accepted, 'bug1789 详情')
+
+  const now = Date.now()
+  const existing = [{
+    profile: 'corp:user', conversation: 'direct-1', sender: 'alice',
+    question: 'bug1789 咱们做的只留5个选项', mediaRefs: [], status: 'review', createdAt: new Date(now - 30_000).toISOString()
+  }]
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'direct-1', sender: 'alice', question: 'bug1789 咱们做的只留5个选项', mediaRefs: []
+  }, existing, regexRule, now), true)
+  const anchor = pickAnchorMessage([
+    { messageId: 'bare', content: 'bug1789', mediaRefs: [] },
+    { messageId: 'text', content: 'bug1789 详细复现步骤', mediaRefs: [] }
+  ], regexRule)
+  assert.equal(anchor.messageId, 'text')
+  assert.equal(isSubstantiveMessage({ content: 'bug1789', mediaRefs: [] }, regexRule), false)
+  assert.equal(isSubstantiveMessage({ content: 'bug1789 详细复现步骤', mediaRefs: [] }, regexRule), true)
 })
 
 test('ai replies are rejected as ai-tag before whitelist and scope checks', () => {
@@ -606,6 +742,16 @@ test('duplicate resend detection catches active/recent resends without blocking 
     question: '实际一条都没有导入成功，提示导入成功了2条',
     mediaRefs: [{ mediaId: '@img1' }]
   }, [{ ...existing[0], status: 'cancelled' }], r, now), false, '已取消任务允许重发')
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: '实际一条都没有导入成功，提示导入成功了2条',
+    mediaRefs: [{ mediaId: '@img1' }]
+  }, [{ ...existing[0], status: 'executed', createdAt: new Date(now - 30_000).toISOString() }], r, now), true, '近期已执行的仅执行任务应去重')
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: '实际一条都没有导入成功，提示导入成功了2条',
+    mediaRefs: [{ mediaId: '@img1' }]
+  }, [{ ...existing[0], status: 'executed', createdAt: new Date(now - 180_000).toISOString() }], r, now), false, '超过窗口的已执行任务允许重发')
   assert.equal(isDuplicateResend({
     profile: 'corp:user', conversation: 'cid', sender: 'alice',
     question: '实际一条都没有导入成功，提示导入成功了2条',

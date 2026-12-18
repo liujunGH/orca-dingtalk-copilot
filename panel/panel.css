@@ -859,6 +859,11 @@ details.disclosure > summary {
   background: color-mix(in srgb, var(--fg) 8%, transparent);
 }
 
+.badge.mode-exec {
+  color: var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 14%, transparent);
+}
+
 .rule-row {
   gap: 6px;
 }
