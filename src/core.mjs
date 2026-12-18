@@ -879,6 +879,67 @@ export function formatCombinedQuestion(messages, options = {}) {
   return clampText(lines.join('\n'), maxChars)
 }
 
+const CHAT_TITLE_MAX_CHARS = 80
+
+function clipTitleChars(text, maxChars) {
+  const chars = Array.from(String(text ?? ''))
+  if (chars.length <= maxChars) return chars.join('')
+  return `${chars.slice(0, Math.max(0, maxChars - 1)).join('').trimEnd()}…`
+}
+
+function collapseTitleText(value) {
+  return String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export function summarizeQuestionForTitle(question, maxChars = 32) {
+  const raw = typeof question === 'string' ? question : ''
+  if (!raw.trim()) return ''
+  const cleaned = cleanMessageContent(raw)
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => {
+      if (!line) return false
+      if (/^用户在约 .*连续发送了 \d+ 条消息/.test(line)) return false
+      if (/^\[消息 \d+/.test(line)) return false
+      if (/^用户问题[:：]?$/.test(line)) return false
+      return true
+    })
+  const text = collapseTitleText(
+    lines.join(' ')
+      .replace(/\[(?:图片消息|图片|截图|附件|文件|视频|语音|表情)\]/gi, ' ')
+  ).replace(/^[\s:：,，.。!！?？~～、|*#>_-]+/, '')
+  if (!text) {
+    if (/图片|截图/.test(raw)) return '图片反馈'
+    if (/附件|文件/.test(raw)) return '附件反馈'
+    return ''
+  }
+  return clipTitleChars(text, maxChars)
+}
+
+export function buildJobChatTitle(job, rule, conversationName = '') {
+  const ruleLabel = clipTitleChars(collapseTitleText(job?.ruleName || rule?.name || '钉钉消息'), 20) || '钉钉消息'
+  const sender = clipTitleChars(collapseTitleText(job?.senderName || ''), 18)
+  const conversation = clipTitleChars(collapseTitleText(conversationName || job?.conversationName || ''), 20)
+  const groupKind = ['group', 'all-group', 'at-me'].includes(rule?.kind)
+  let who = ''
+  if (groupKind) {
+    if (conversation && sender && conversation !== sender) who = `${conversation}·${sender}`
+    else who = conversation || sender
+  } else {
+    who = sender || conversation
+  }
+  who = clipTitleChars(who, 28)
+  const head = who ? `${ruleLabel}｜${who}` : ruleLabel
+  const topic = summarizeQuestionForTitle(job?.question, 64)
+  if (!topic) return clipTitleChars(head, CHAT_TITLE_MAX_CHARS)
+  const remain = Math.max(10, CHAT_TITLE_MAX_CHARS - Array.from(head).length - 1)
+  return `${head}：${clipTitleChars(topic, Math.min(32, remain))}`
+}
+
 export function extractMediaRefs(input) {
   if (!input || typeof input !== 'object') return []
   const messageId = input.message_id || input.messageId || ''

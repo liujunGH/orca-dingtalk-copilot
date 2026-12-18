@@ -20,7 +20,7 @@ export type Job = {
   conversation: string; sender: string; message: string; question: string
   answer: string; status: string; createdAt: string; historyTrimmed?: boolean
   simulated?: boolean; senderName?: string; conversationName?: string; hasSession?: boolean
-  sessionChat?: string; error?: string; errorStage?: string
+  sessionMapped?: boolean; sessionChat?: string; error?: string; errorStage?: string
   auto?: boolean; autoHeld?: 'cooldown' | 'daily-limit'; execOnly?: boolean
   sourceMessageIds?: string[]; mediaRefs?: MediaRef[]
   mediaFiles?: string[]; mediaErrors?: string[]

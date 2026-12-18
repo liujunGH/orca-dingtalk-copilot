@@ -54,6 +54,9 @@ if (args.includes('+listen-im')) {
     fs.appendFileSync(file('send'), JSON.stringify({ args, text, chat }) + '\\n')
     output({ message: { id: requestId, to_handle: 'orca_session_id:' + chat } })
   })
+} else if (args.includes('chat') && args.includes('rename')) {
+  fs.appendFileSync(file('rename'), JSON.stringify({ session: value('--session'), name: value('--name') }) + '\\n')
+  output({ applied: true, name: value('--name') })
 } else if (args.includes('+messages-reply')) {
   readStdin(text => {
     fs.appendFileSync(file('reply'), JSON.stringify({ args, text }) + '\\n')
@@ -157,7 +160,7 @@ test('v0.1.1: aggregates lookback messages, downloads screenshots, isolates busy
     assert.match(aggJob.question, /\[图片\]/)
     assert.match(aggJob.question, /帮看下 薪资包下载报错/)
     assert.deepEqual(aggJob.sourceMessageIds, ['img-1', 'text-1'])
-    assert.equal(aggJob.answer, 'answer for 钉钉 聚合规则')
+    assert.equal(aggJob.answer, 'answer for 聚合规则｜Alice：帮看下 薪资包下载报错')
 
     const sends = (await readFile(binary + '.send', 'utf8')).trim().split('\n').map(line => JSON.parse(line))
     const aggSend = sends.find((item: any) => item.text.includes('帮看下 薪资包下载报错'))
@@ -165,6 +168,8 @@ test('v0.1.1: aggregates lookback messages, downloads screenshots, isolates busy
     assert.match(aggSend.text, /shot\.png/)
     assert.match(aggSend.text, /附加的截图已自动下载/)
     assert.ok(aggSend.text.includes('合并说明'))
+    const renames = (await readFile(binary + '.rename', 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(renames.some((item: any) => item.name === '聚合规则｜Alice：帮看下 薪资包下载报错' && item.session.startsWith('chat-')))
 
     const busyJob = state.jobs.find((job: any) => job.message === 'busy-1')
     assert.ok(busyJob)
