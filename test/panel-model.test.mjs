@@ -210,6 +210,7 @@ test('formatJobMeta hides internal simulation conversation ids and deduplicates 
 test('canResetJobSession only allows non-simulated mapped jobs on continuous rules', () => {
   const ruleList = [
     { id: 'r-cont', sessionMode: 'continuous' },
+    { id: 'r-topic', sessionMode: 'topic' },
     { id: 'r-single', sessionMode: 'single' }
   ]
   const baseJob = {
@@ -222,6 +223,7 @@ test('canResetJobSession only allows non-simulated mapped jobs on continuous rul
   assert.equal(canResetJobSession(baseJob, ruleList), true)
   assert.equal(canResetJobSession({ ...baseJob, simulated: true }, ruleList), false)
   assert.equal(canResetJobSession({ ...baseJob, ruleId: 'r-single' }, ruleList), false)
+  assert.equal(canResetJobSession({ ...baseJob, ruleId: 'r-topic' }, ruleList), true)
   assert.equal(canResetJobSession({ ...baseJob, ruleId: 'r-deleted' }, ruleList), false)
   assert.equal(canResetJobSession({ ...baseJob, sessionMapped: false }, ruleList), false)
   assert.equal(canResetJobSession({ ...baseJob, status: 'working' }, ruleList), false)

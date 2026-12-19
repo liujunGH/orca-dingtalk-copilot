@@ -16,7 +16,7 @@ export const MAX_LABELS = 1000
 export const MAX_DISCOVERY_OPTIONS = 500
 export const MAX_PREFIXES = 20
 export const RULE_KINDS = ['group', 'all-group', 'direct', 'sender', 'all-direct', 'at-me']
-export const SESSION_MODES = ['continuous', 'single']
+export const SESSION_MODES = ['continuous', 'topic', 'single']
 export const REPLY_MODES = ['review', 'auto', 'exec']
 export const MATCH_MODES = ['prefix', 'contains', 'regex']
 
@@ -392,7 +392,155 @@ export function normalizeEvent(input) {
   if (normalized.messageAiSendFlag === undefined) {
     normalized.messageAiSendFlag = normalized.message_ai_send_flag ?? normalized.aiSendFlag ?? normalized.ai_send_flag
   }
+  const quoted = normalizeQuotedMessage(
+    normalized.quotedMessage ?? normalized.quoted_message ?? normalized.quote ?? normalized.quoted ?? null
+  )
+  if (quoted) {
+    normalized.quotedMessage = quoted
+    normalized.quoted_message = quoted
+  }
   return normalized
+}
+
+export function normalizeQuotedMessage(input) {
+  if (!input) return null
+  let value = input
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed
+      } catch {}
+    }
+    if (typeof value === 'string') return { messageId: '', text: value.slice(0, 4000) }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const messageId = String(value.messageId ?? value.message_id ?? value.id ?? '').trim().slice(0, 256)
+  const text = String(value.text ?? value.content ?? value.body ?? '').slice(0, 4000)
+  const sender = String(value.sender ?? value.sender_open_dingtalk_id ?? '').trim().slice(0, 256)
+  if (!messageId && !text) return null
+  return { messageId, text, sender }
+}
+
+export function extractQuotedInfo(event) {
+  const normalized = normalizeEvent(event)
+  return normalized?.quotedMessage ?? null
+}
+
+export function extractIssueKeys(...inputs) {
+  const text = inputs.filter(value => typeof value === 'string').join('\n')
+  if (!text.trim()) return []
+  const seen = []
+  const re = /(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,9}-\d+)(?![A-Za-z0-9])/g
+  let match
+  while ((match = re.exec(text))) {
+    const key = match[1].toUpperCase()
+    if (!seen.includes(key)) seen.push(key)
+    if (seen.length >= 12) break
+  }
+  return seen
+}
+
+function topicTokens(text) {
+  const value = String(text ?? '').toLowerCase()
+  const tokens = new Set()
+  const latin = value.match(/[a-z][a-z0-9_-]{1,}/g) || []
+  for (const word of latin) tokens.add(word)
+  const runs = value.replace(/https?:\/\/\S+/g, ' ').replace(/[^\u4e00-\u9fff]+/g, '|').split('|').filter(Boolean)
+  for (const run of runs) {
+    if (run.length === 1) tokens.add(run)
+    for (let index = 0; index < run.length - 1; index += 1) tokens.add(run.slice(index, index + 2))
+  }
+  return tokens
+}
+
+export function topicTextSimilarity(left, right) {
+  const a = topicTokens(left)
+  const b = topicTokens(right)
+  if (!a.size || !b.size) return 0
+  let shared = 0
+  for (const token of a) if (b.has(token)) shared += 1
+  return shared / Math.min(a.size, b.size)
+}
+
+const CONTINUATION_CUE_RE = /(同样|也是|还是|依旧|一样|这个|上面|刚才|继续|补充|再试|复测|同问|又出现|还是不行|还是报错|仍然|同样的问题)/
+
+export function hasContinuationCue(text) {
+  return CONTINUATION_CUE_RE.test(String(text ?? ''))
+}
+
+export const TOPIC_SESSION_WINDOW_MS = 20 * 60 * 1000
+
+export function pickTopicSessions(pool, job, options = {}) {
+  const now = Number.isFinite(options.now) ? options.now : Date.now()
+  const idleWindowMs = Number.isFinite(options.idleWindowMs) ? options.idleWindowMs : TOPIC_SESSION_WINDOW_MS
+  const sessions = Array.isArray(pool) ? pool : []
+  const question = typeof job?.question === 'string' ? job.question : ''
+  const issueKeys = Array.isArray(job?.issueKeys) && job.issueKeys.length
+    ? job.issueKeys
+    : extractIssueKeys(question)
+  const quotedId = typeof job?.quotedMessageId === 'string' ? job.quotedMessageId : ''
+  const quotedText = typeof job?.quotedText === 'string' ? job.quotedText : ''
+  const allKeys = [...new Set([...issueKeys, ...extractIssueKeys(quotedText)])]
+  const cue = hasContinuationCue(question)
+  const ranked = []
+  for (const session of sessions) {
+    if (!session || typeof session.chat !== 'string' || !session.chat) continue
+    const updatedAt = Date.parse(session.updatedAt || '')
+    const age = Number.isFinite(updatedAt) ? now - updatedAt : Infinity
+    const sessionKeys = Array.isArray(session.issueKeys) ? session.issueKeys : []
+    const messageIds = Array.isArray(session.messageIds) ? session.messageIds : []
+    const replyMessageIds = Array.isArray(session.replyMessageIds) ? session.replyMessageIds : []
+    const sessionText = `${session.question || ''}\n${session.lastReply || ''}`
+    let reason = ''
+    let score = 0
+    if (quotedId && (messageIds.includes(quotedId) || replyMessageIds.includes(quotedId))) {
+      reason = 'quote'
+      score = 3
+    } else if (allKeys.length && sessionKeys.some(key => allKeys.includes(key))) {
+      reason = 'issue'
+      score = 2
+    } else if (quotedText) {
+      const similarity = topicTextSimilarity(quotedText, sessionText)
+      if (similarity >= 0.5) {
+        reason = 'quote-text'
+        score = 2.5 + similarity
+      }
+    }
+    if (!reason) {
+      if (allKeys.length) continue
+      if (age > idleWindowMs) continue
+      const similarity = topicTextSimilarity(question, sessionText)
+      if (similarity >= 0.55 || (cue && similarity >= 0.25)) {
+        reason = 'window'
+        score = 1 + similarity + (cue ? 0.2 : 0)
+      }
+    }
+    if (!reason) continue
+    ranked.push({ session, reason, score, updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0 })
+  }
+  ranked.sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt))
+  return ranked
+}
+
+export function diagnoseUnmatchedEvent(rules, event) {
+  const enabled = (Array.isArray(rules) ? rules : []).filter(rule => rule?.enabled)
+  if (!enabled.length) return { reason: REJECTION_REASON_LABELS.disabled }
+  const results = enabled.map(rule => ({ rule, result: evaluateEvent(rule, event) }))
+  const pick = reason => results.find(item => item.result?.reason === reason)
+  for (const reason of ['whitelist', 'prefix', 'ai-tag', 'scope']) {
+    const hit = pick(reason)
+    if (hit) {
+      const label = REJECTION_REASON_LABELS[reason]
+      const name = hit.rule.name ? `（${hit.rule.name}）` : ''
+      return { reason: `${label}${name}`, ruleName: hit.rule.name }
+    }
+  }
+  const invalid = pick('invalid')
+  if (invalid) return { reason: REJECTION_REASON_LABELS.invalid, ruleName: invalid.rule.name }
+  return { reason: REJECTION_REASON_LABELS.type }
 }
 
 function matchSinglePrefix(trimmed, trigger) {

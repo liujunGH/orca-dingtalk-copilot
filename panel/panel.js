@@ -24,7 +24,7 @@ const scopeHints = {
   sender: '旧版范围：同时监听所选联系人的私聊和他们在任意群里的消息。如只想听私聊，可一键转为“单聊 · 指定联系人”。'
 }
 const matchModeHints = {
-  contains: '消息任意位置出现任一触发词即匹配（不区分大小写，英文词防半个单词误触但允许后接数字单号如 bug1789），并保留完整正文交给 Bot。',
+  contains: '消息任意位置出现任一触发词即匹配（不区分大小写，英文词防半个单词误触但允许后接数字如 bug1789），并保留完整正文交给 Bot。',
   prefix: '仅当消息开头是触发词时匹配，交给 Bot 的正文是触发词后面的内容；适合群聊防误触。',
   regex: '使用 JavaScript 正则匹配消息正文（默认忽略大小写，也支持 /表达式/i 写法），并保留完整正文交给 Bot。'
 }
@@ -342,7 +342,7 @@ function chooseRule(id, reveal = false) {
 function addRule() {
   const rule = {
     id: `rule_${crypto.randomUUID()}`, name: '新规则', enabled: false, kind: 'group', targets: [],
-    bot: options.bots[0] || '', prefix: 'bug, 看下, 报错, DHRVI-', allowedSenders: '', mode: 'review',
+    bot: options.bots[0] || '', prefix: 'bug, 看下, 报错', allowedSenders: '', mode: 'review',
     sessionMode: 'continuous', matchMode: 'contains', replyPrompt: ''
   }
   change({ rules: [...draft.rules, rule] }); chooseRule(rule.id, true)
@@ -746,7 +746,7 @@ function renderPrefixChips(container, warning, value, kind, matchMode = 'prefix'
     container.hidden = true
     const trimmed = String(value || '').trim()
     let message = ''
-    if (!trimmed && kind !== 'at-me') message = '请填写触发正则，例如：\\bbug\\d*|本周要?发版任务'
+    if (!trimmed && kind !== 'at-me') message = '请填写触发正则，例如：\\bbug\\d*|看下'
     else if (trimmed) message = validateTriggerRegex(trimmed)
     warning.textContent = message
     warning.hidden = !message
@@ -814,9 +814,9 @@ function renderEditor() {
   const prefixInput = el('input', {
     value: rule.prefix, type: 'text', maxLength: 256, 'aria-label': prefixLabelText,
     placeholder: matchMode === 'regex'
-      ? '例如：\\bbug\\d*|本周要?发版任务 或 /DHRVI-\\d+/i'
+      ? '例如：\\bbug\\d*|看下 或 /bug\\d+/i'
       : matchMode === 'contains'
-        ? '例如：bug, 看下, 报错, DHRVI-（用逗号或分号分隔）'
+        ? '例如：bug, 看下, 报错（用逗号或分号分隔）'
         : '例如：#ai, /bot, 帮我（用逗号或分号分隔）'
   })
   const removePrefixAt = index => {
@@ -940,7 +940,7 @@ function renderEditor() {
     select('触发词匹配方式', matchMode, [
       { value: 'contains', label: '包含触发词（消息任意位置出现即匹配，推荐）' },
       { value: 'prefix', label: '前缀匹配（仅消息开头匹配，适合群聊防误触）' },
-      { value: 'regex', label: '正则匹配（自定义表达式，如 \\bbug\\d*|本周要?发版）' }
+      { value: 'regex', label: '正则匹配（自定义表达式，如 \\bbug\\d*|看下）' }
     ], value => { patch({ matchMode: value }); renderEditor() }),
     el('label', { class: 'field' }, el('span', {}, prefixLabelText), prefixInput),
     prefixChips,
@@ -955,8 +955,8 @@ function renderEditor() {
   if (rule.mode === 'auto') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 答案将直接以你的身份发送（带“AI助手回复，非本人”标记）。冷却时间与每日上限可在“设置 → 自动回复保护”中配置：冷却按“规则 + 钉钉会话”计时，每日上限按账号当天所有自动规则合计；触发保护时消息会转为待审核，不会自动发送。'))
   if (rule.mode === 'exec') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 会直接执行任务；插件不会向钉钉发送任何回复，也不贴「收到」表情。任务完成后在消息列表标为“已执行”，可查看 Bot 输出但不会发送；Bot 的本机工具权限仍由 Orca 中该 Bot 的配置决定。'))
   form.append(disclosure('高级：会话与回复要求',
-    select('会话模式', rule.sessionMode, [{ value: 'continuous', label: '连续对话' }, { value: 'single', label: '每次独立' }], sessionMode => patch({ sessionMode })),
-    el('p', { class: 'small muted' }, '连续对话：同一规则、会话和发送人复用同一个 Orca 会话以保留上下文；若发现上次任务仍在运行，会自动开启新会话隔离，避免回答串台。每次独立：每条消息新开会话，不保留上下文（拆条消息仍会先合并再处理）。'),
+    select('会话模式', rule.sessionMode, [{ value: 'continuous', label: '连续对话' }, { value: 'topic', label: '按话题分组' }, { value: 'single', label: '每次独立' }], sessionMode => patch({ sessionMode })),
+    el('p', { class: 'small muted' }, '连续对话：同一规则、会话和发送人复用同一个 Orca 会话以保留上下文；若发现上次任务仍在运行，会自动开启新会话隔离，避免回答串台。按话题分组：按引用回复、消息里的编号（如 ABC-123）或近期相似话题，自动归到对应会话；识别为新话题时新开会话并命名。每次独立：每条消息新开会话，不保留上下文（拆条消息仍会先合并再处理）。'),
     promptField
   ))
   if (['group', 'all-group', 'at-me'].includes(rule.kind) || legacyDirectAllow.length > 0) {

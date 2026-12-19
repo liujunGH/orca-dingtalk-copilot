@@ -46,7 +46,11 @@ import {
   normalizeConversationNames,
   mergeGroupOptions,
   normalizePeople,
-  resolveExecutable
+  resolveExecutable,
+  extractQuotedInfo,
+  extractIssueKeys,
+  pickTopicSessions,
+  diagnoseUnmatchedEvent
 } from './core.mjs'
 import {
   STORAGE_LIMITS,
@@ -57,9 +61,21 @@ import {
   rememberSession
 } from './storage.mjs'
 
+type TopicSession = {
+  chat: string
+  updatedAt: string
+  title?: string
+  question?: string
+  lastReply?: string
+  issueKeys?: string[]
+  messageIds?: string[]
+  replyMessageIds?: string[]
+}
+
 type RuntimeState = {
   jobs: Job[]
   sessions: Record<string, string>
+  sessionPools?: Record<string, TopicSession[]>
   seen: string[]
   migrated?: boolean
 }
@@ -162,7 +178,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
 
   const repository = createRuntimeRepository(orca.storage)
-  let runtime: RuntimeState = { jobs: [], sessions: {}, seen: [], migrated: false }
+  let runtime: RuntimeState = { jobs: [], sessions: {}, sessionPools: {}, seen: [], migrated: false }
   try {
     runtime = await repository.load() as RuntimeState
   } catch {
@@ -171,6 +187,7 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   let jobs: Job[] = runtime.jobs
   let sessions: Record<string, string> = runtime.sessions
+  let sessionPools: Record<string, TopicSession[]> = runtime.sessionPools || {}
   let seen: string[] = runtime.seen
   const pending: Job[] = []
   const children = new Map<string, ListenerEntry>()
@@ -236,14 +253,18 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
 
   const displayJob = (job: Job): Job => {
-    const mappedChat = !job.simulated ? sessions[sessionKey(job)] : undefined
-    const chat = mappedChat ?? job.sessionChat
+    const rule = config.rules.find(item => item.id === job.ruleId)
+    const topicMode = rule?.sessionMode === 'topic'
+    const mappedChat = !job.simulated && !topicMode ? sessions[sessionKey(job)] : undefined
+    const topicMapped = topicMode && !job.simulated && Boolean(job.sessionChat) &&
+      Boolean((sessionPools[sessionKey(job)] || []).some(item => item.chat === job.sessionChat))
+    const chat = topicMode ? job.sessionChat : (mappedChat ?? job.sessionChat)
     const conversationName = discoveredNames.get(job.profile)?.get(job.conversation) || job.conversationName || config.labels?.[job.conversation]
     return {
       ...job,
       ...(conversationName ? { conversationName } : {}),
       hasSession: Boolean(chat),
-      sessionMapped: Boolean(mappedChat),
+      sessionMapped: topicMode ? topicMapped : Boolean(mappedChat),
       ...(chat ? { sessionChat: chat } : {})
     }
   }
@@ -273,12 +294,31 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
+  const diagnosticSeen = new Map<string, number>()
+  const DIAGNOSTIC_DEDUPE_MS = 60 * 1000
   const pushDiagnostic = (event: any, reason: string, extra: Partial<DiagnosticEntry> = {}) => {
     const conversation = typeof event?.conversation_id === 'string' ? event.conversation_id.slice(0, 120) : ''
     const preview = typeof event?.content === 'string' ? event.content.replace(/\s+/g, ' ').trim().slice(0, 100) : ''
     const sender = typeof event?.sender_open_dingtalk_id === 'string' ? event.sender_open_dingtalk_id.slice(0, 120) : ''
     const senderName = typeof event?.sender === 'string' && event.sender.trim() ? event.sender.trim().slice(0, 80) : ''
     const messageId = typeof event?.message_id === 'string' && event.message_id.trim() ? event.message_id.trim().slice(0, 128) : ''
+    const now = Date.now()
+    if (messageId) {
+      const dedupeKey = `${messageId}\0${reason}`
+      const last = diagnosticSeen.get(dedupeKey)
+      if (last !== undefined && now - last < DIAGNOSTIC_DEDUPE_MS) return
+      diagnosticSeen.set(dedupeKey, now)
+      if (diagnosticSeen.size > 500) {
+        for (const [key, at] of diagnosticSeen) {
+          if (now - at >= DIAGNOSTIC_DEDUPE_MS) diagnosticSeen.delete(key)
+        }
+        while (diagnosticSeen.size > 500) {
+          const oldest = diagnosticSeen.keys().next().value
+          if (oldest === undefined) break
+          diagnosticSeen.delete(oldest)
+        }
+      }
+    }
     const conversationName = discoveredNames.get(config.profile)?.get(conversation) || config.labels?.[conversation]
     diagnostics.unshift({
       at: new Date().toISOString(),
@@ -294,20 +334,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     if (diagnostics.length > MAX_DIAGNOSTICS) diagnostics.length = MAX_DIAGNOSTICS
   }
 
-  const diagnoseUnmatched = (event: any): string => {
-    const reasons = new Set<string>()
-    let anyRule = false
-    for (const rule of config.rules) {
-      if (!rule.enabled) continue
-      anyRule = true
-      const result = evaluateEvent(rule, event)
-      if (result.reason && result.reason !== 'type' && result.reason !== 'invalid') reasons.add(result.reason)
-    }
-    if (!anyRule) return REJECTION_REASON_LABELS.disabled
-    const order = ['ai-tag', 'whitelist', 'prefix', 'scope']
-    const labels = order.filter(reason => reasons.has(reason)).map(reason => REJECTION_REASON_LABELS[reason])
-    return labels.length ? labels.join('；') : REJECTION_REASON_LABELS.type
-  }
+  const diagnoseUnmatched = (event: any): string => diagnoseUnmatchedEvent(config.rules, event).reason
 
   const post = () => {
     try { orca.panels.post('bridge.changed', snapshot()) } catch {}
@@ -350,11 +377,54 @@ export default async function activate(orca: OrcaWorkerApi) {
     const copy = {
       jobs: JSON.parse(JSON.stringify(jobs)),
       sessions: JSON.parse(JSON.stringify(sessions)),
+      sessionPools: JSON.parse(JSON.stringify(sessionPools)),
       seen: [...seen]
     }
     const run = saving.catch(() => {}).then(() => repository.save(copy))
     saving = run
     return run
+  }
+
+  const upsertTopicSession = (baseKey: string, patch: {
+    chat: string
+    title?: string
+    question?: string
+    messageIds?: string[]
+    issueKeys?: string[]
+  }) => {
+    const pool = sessionPools[baseKey] || []
+    const existing = pool.find(item => item.chat === patch.chat)
+    const messageIds = [...new Set([...(existing?.messageIds || []), ...(patch.messageIds || [])].filter(Boolean))]
+    const issueKeys = [...new Set([...(existing?.issueKeys || []), ...(patch.issueKeys || [])].filter(Boolean))].slice(0, STORAGE_LIMITS.maxTopicIssueKeys)
+    const merged: TopicSession = {
+      ...(existing || {}),
+      chat: patch.chat,
+      updatedAt: new Date().toISOString(),
+      ...(patch.title || existing?.title ? { title: patch.title || existing?.title } : {}),
+      ...(patch.question || existing?.question ? { question: patch.question || existing?.question } : {}),
+      ...(messageIds.length ? { messageIds: messageIds.slice(-STORAGE_LIMITS.maxTopicMessageIds) } : {}),
+      ...(issueKeys.length ? { issueKeys } : {})
+    }
+    sessionPools[baseKey] = [...pool.filter(item => item.chat !== patch.chat), merged]
+      .slice(-STORAGE_LIMITS.maxTopicSessionsPerPool)
+  }
+
+  const ruleForJobTopic = (job: Job) => config.rules.find(rule => rule.id === job.ruleId)?.sessionMode === 'topic'
+
+  const updateTopicSessionReply = (job: Job, sentId: string, answer: string) => {
+    if (!job.sessionChat) return
+    const pool = sessionPools[sessionKey(job)]
+    if (!Array.isArray(pool) || !pool.length) return
+    const index = pool.findIndex(item => item.chat === job.sessionChat)
+    if (index < 0) return
+    const existing = pool[index]
+    const replyMessageIds = [...new Set([...(existing.replyMessageIds || []), sentId].filter(Boolean))]
+    pool[index] = {
+      ...existing,
+      updatedAt: new Date().toISOString(),
+      lastReply: String(answer ?? '').replace(/\s+/g, ' ').trim().slice(0, 300),
+      ...(replyMessageIds.length ? { replyMessageIds: replyMessageIds.slice(-STORAGE_LIMITS.maxTopicMessageIds) } : {})
+    }
   }
 
   let needsPersist = Boolean(runtime.migrated)
@@ -546,14 +616,21 @@ export default async function activate(orca: OrcaWorkerApi) {
 
     let confirmed = false
     let sendError: unknown = null
+    let sentMessageId = ''
     try {
       const result = await runJson(config.dwsPath, replyArgs(job), `${AI_REPLY_PREFIX}\n${answer}`, signal)
       confirmed = Boolean(deliveryConfirmed(result))
-      if (!confirmed) sendError = new Error('未收到送达确认回执')
+      if (confirmed) {
+        sentMessageId = typeof result?.messageId === 'string' && result.messageId
+          ? result.messageId
+          : (typeof result?.openMessageId === 'string' ? result.openMessageId : '')
+      } else sendError = new Error('未收到送达确认回执')
     } catch (error) {
       sendError = error
     }
     if (confirmed) {
+      if (sentMessageId) job.replyMessageId = sentMessageId.slice(0, 256)
+      if (ruleForJobTopic(job)) updateTopicSessionReply(job, sentMessageId, answer)
       job.status = 'sent'
       delete job.error
       delete job.errorStage
@@ -703,6 +780,16 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   const isExecJob = (job: Job, rule?: Rule | null) => job.execOnly === true || rule?.mode === 'exec'
 
+  function jobsConflictInSession(job: Job, other: Job, rule: Rule) {
+    if (sessionKey(job) !== sessionKey(other)) return false
+    if (rule.sessionMode !== 'topic') return true
+    if (job.sessionChat && other.sessionChat && job.sessionChat === other.sessionChat) return true
+    const left = Array.isArray(job.issueKeys) ? job.issueKeys : []
+    const right = Array.isArray(other.issueKeys) ? other.issueKeys : []
+    if (!left.length || !right.length) return true
+    return left.some(key => right.includes(key))
+  }
+
   async function processJob(job: Job, rule: Rule, signal: AbortSignal) {
     const execOnly = isExecJob(job, rule)
     if (execOnly) job.execOnly = true
@@ -720,14 +807,30 @@ export default async function activate(orca: OrcaWorkerApi) {
     let stage: 'bot' | 'timeout' | 'response' = 'bot'
     try {
       const key = sessionKey(job)
-      let targetChat = (!job.simulated && rule.sessionMode === 'continuous') ? (sessions[key] ?? '') : ''
-      if (!job.simulated && targetChat) {
-        const busy = await probeSessionBusy(targetChat, signal)
-        if (busy) {
-          delete sessions[key]
-          targetChat = ''
-          notice = '原 Orca 会话仍在处理上一条任务，已自动开启新会话隔离，避免回答串台。'
+      let targetChat = ''
+      if (!job.simulated && rule.sessionMode === 'topic') {
+        const ranked = pickTopicSessions(sessionPools[key] || [], job)
+        for (const item of ranked) {
+          const busy = await probeSessionBusy(item.session.chat, signal)
+          if (!busy) {
+            targetChat = item.session.chat
+            break
+          }
+        }
+        if (!targetChat && ranked.length) {
+          notice = '匹配到的会话仍在处理上一条任务，已自动开启新会话隔离，避免回答串台。'
           post()
+        }
+      } else if (!job.simulated && rule.sessionMode === 'continuous') {
+        targetChat = sessions[key] ?? ''
+        if (targetChat) {
+          const busy = await probeSessionBusy(targetChat, signal)
+          if (busy) {
+            delete sessions[key]
+            targetChat = ''
+            notice = '原 Orca 会话仍在处理上一条任务，已自动开启新会话隔离，避免回答串台。'
+            post()
+          }
         }
       }
       const currentChat = targetChat || 'new'
@@ -785,6 +888,14 @@ export default async function activate(orca: OrcaWorkerApi) {
       job.requestId = requestId
       if (!job.simulated && rule.sessionMode === 'continuous') {
         rememberSession(sessions, key, chat)
+      } else if (!job.simulated && rule.sessionMode === 'topic') {
+        upsertTopicSession(key, {
+          chat,
+          title: chatTitle,
+          question: job.question.replace(/\s+/g, ' ').trim().slice(0, 300),
+          messageIds: [...(job.sourceMessageIds || []), job.message],
+          issueKeys: job.issueKeys || []
+        })
       }
       try {
         await persist()
@@ -956,7 +1067,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         continue
       }
       if (!job.simulated && rule.sessionMode !== 'single' &&
-          jobs.some(other => other.id !== job.id && other.status === 'unknown' && sessionKey(other) === sessionKey(job))) {
+          jobs.some(other => other.id !== job.id && other.status === 'unknown' && jobsConflictInSession(job, other, rule))) {
         pending.splice(index, 1)
         job.status = 'unknown'
         job.errorStage = 'session'
@@ -1022,7 +1133,12 @@ export default async function activate(orca: OrcaWorkerApi) {
     rule: Rule,
     event: any,
     question: string,
-    extras: { sourceMessageIds?: string[]; mediaRefs?: MediaRef[]; simulated?: boolean } = {}
+    extras: {
+      sourceMessageIds?: string[]
+      mediaRefs?: MediaRef[]
+      simulated?: boolean
+      quoted?: { messageId?: string; text?: string } | null
+    } = {}
   ) => {
     const simulated = Boolean(extras.simulated)
     const id = jobKey(config.profile, event)
@@ -1041,6 +1157,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       post()
       return false
     }
+    const quoted = extras.quoted ?? extractQuotedInfo(event)
+    const issueKeys = extractIssueKeys(question, typeof event?.content === 'string' ? event.content : '', quoted?.text || '')
     const key = sessionKey({
       profile: config.profile,
       ruleId: rule.id,
@@ -1048,8 +1166,15 @@ export default async function activate(orca: OrcaWorkerApi) {
       conversation: event.conversation_id,
       sender: event.sender_open_dingtalk_id
     })
-    if (!simulated && rule.sessionMode !== 'single' &&
-        jobs.some(job => job.status === 'unknown' && sessionKey(job) === key)) {
+    const unknownConflict = rule.sessionMode === 'topic'
+      ? jobs.some(job => {
+        if (job.status !== 'unknown' || sessionKey(job) !== key) return false
+        const otherKeys = Array.isArray(job.issueKeys) ? job.issueKeys : []
+        if (!issueKeys.length || !otherKeys.length) return true
+        return issueKeys.some(item => otherKeys.includes(item))
+      })
+      : jobs.some(job => job.status === 'unknown' && sessionKey(job) === key)
+    if (!simulated && rule.sessionMode !== 'single' && unknownConflict) {
       pushDiagnostic(event, REJECTION_REASON_LABELS['unknown-session'], { ruleName: rule.name })
       notice = '该会话有待确认任务，新消息未交给 Bot；请核实后解除待确认。'
       post()
@@ -1077,7 +1202,10 @@ export default async function activate(orca: OrcaWorkerApi) {
       status: 'queued',
       createdAt: new Date().toISOString(),
       ...(rule.mode === 'exec' ? { execOnly: true } : {}),
-      ...(simulated ? { simulated: true } : {})
+      ...(simulated ? { simulated: true } : {}),
+      ...(issueKeys.length ? { issueKeys } : {}),
+      ...(typeof quoted?.messageId === 'string' && quoted.messageId ? { quotedMessageId: quoted.messageId.slice(0, 256) } : {}),
+      ...(typeof quoted?.text === 'string' && quoted.text ? { quotedText: quoted.text.slice(0, 1000) } : {})
     }
     const senderName = typeof event.sender === 'string' ? event.sender.trim().slice(0, 256) : ''
     if (senderName) job.senderName = senderName
@@ -1198,9 +1326,18 @@ export default async function activate(orca: OrcaWorkerApi) {
         })
       }
     }
+    let quoted: { messageId?: string; text?: string } | null = null
+    for (const item of [...combined].reverse()) {
+      const info = extractQuotedInfo(item.event)
+      if (info && (info.messageId || info.text)) {
+        quoted = info
+        break
+      }
+    }
     const created = await createJobRecord(batch.rule, anchor.event, question, {
       sourceMessageIds: combined.map(item => item.messageId),
-      mediaRefs: refs
+      mediaRefs: refs,
+      quoted
     })
     if (created) {
       let removedDiag = false
@@ -2158,7 +2295,8 @@ export default async function activate(orca: OrcaWorkerApi) {
   orca.panels.handle('bridge.openChat', async ({ jobId }) => {
     const job = jobs.find(item => item.id === jobId)
     if (!job) throw new Error('任务不存在或已被清理')
-    const chat = sessions[sessionKey(job)] ?? job.sessionChat
+    const rule = config.rules.find(item => item.id === job.ruleId)
+    const chat = rule?.sessionMode === 'topic' ? job.sessionChat : (sessions[sessionKey(job)] ?? job.sessionChat)
     if (!chat) throw new Error('该任务没有关联的 Orca 会话；请先发送消息或重置上下文后再试')
     let lastError: unknown
     for (const chatId of [chat, `chat:${chat}`]) {
@@ -2201,12 +2339,23 @@ export default async function activate(orca: OrcaWorkerApi) {
   orca.panels.handle('bridge.resetSession', async input => {
     if (input?.all) {
       sessions = {}
+      sessionPools = {}
       for (const job of jobs) delete job.sessionChat
       notice = '已清除全部会话上下文；下一条消息会开启新对话。'
     } else if (typeof input?.jobId === 'string' && input.jobId) {
       const job = jobs.find(item => item.id === input.jobId)
       if (!job) throw new Error('任务不存在或已被清理')
-      delete sessions[sessionKey(job)]
+      const rule = config.rules.find(item => item.id === job.ruleId)
+      const key = sessionKey(job)
+      if (rule?.sessionMode === 'topic') {
+        if (job.sessionChat) {
+          const pool = (sessionPools[key] || []).filter(item => item.chat !== job.sessionChat)
+          if (pool.length) sessionPools[key] = pool
+          else delete sessionPools[key]
+        }
+      } else {
+        delete sessions[key]
+      }
       delete job.sessionChat
       notice = '已重置该任务的会话上下文；下一条消息会开启新对话。'
     } else {

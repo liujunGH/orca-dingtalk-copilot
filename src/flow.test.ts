@@ -263,8 +263,8 @@ if (args.includes('+listen-im')) {
     await waitUntil(async () => {
       const current: any = await worker.request('bridge.state')
       const diagnostics = current.diagnostics || []
-      return diagnostics.some((entry: any) => entry.reason.includes('白名单')) &&
-        diagnostics.some((entry: any) => entry.reason.includes('触发前缀'))
+      return diagnostics.some((entry: any) => entry.reason.includes('白名单') && entry.reason.includes('multi group')) &&
+        diagnostics.every((entry: any) => !entry.reason.includes('；'))
     })
     assert.equal(host.calls.filter(call => call.method === 'notifications.show').length, 3)
     assert.ok(host.calls

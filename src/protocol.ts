@@ -1,5 +1,5 @@
 export type RuleKind = 'group' | 'all-group' | 'direct' | 'sender' | 'all-direct' | 'at-me'
-export type SessionMode = 'continuous' | 'single'
+export type SessionMode = 'continuous' | 'topic' | 'single'
 export type MatchMode = 'prefix' | 'contains' | 'regex'
 export type Rule = {
   id: string; name: string; enabled: boolean; kind: RuleKind
@@ -25,6 +25,7 @@ export type Job = {
   sourceMessageIds?: string[]; mediaRefs?: MediaRef[]
   mediaFiles?: string[]; mediaErrors?: string[]
   requestId?: string; manualInterjection?: boolean; reviewNote?: string
+  issueKeys?: string[]; quotedMessageId?: string; quotedText?: string; replyMessageId?: string
 }
 export type JobCounts = {
   review: number; unknown: number; active: number; total: number
