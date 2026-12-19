@@ -191,3 +191,32 @@ test('persists simulated jobs, readable names and simulated terminal status', as
   assert.equal(loaded.jobs[0].conversationName, '测试群')
   assert.equal(loaded.jobs[0].historyTrimmed, true)
 })
+
+
+test('persists bounded topic session pools alongside legacy session mappings', async () => {
+  const storage = memoryStorage()
+  const repository = createRuntimeRepository(storage)
+  const pool = Array.from({ length: 10 }, (_, index) => ({
+    chat: `chat-${index}`,
+    updatedAt: new Date(Date.UTC(2026, 11, 19, 1, index)).toISOString(),
+    title: `问题 ${index}`,
+    question: `问题描述 ${index}`,
+    issueKeys: [`DHRVI-${2000 + index}`],
+    messageIds: Array.from({ length: 30 }, (_, msg) => `m-${index}-${msg}`),
+    replyMessageIds: [`r-${index}`],
+    lastReply: '回复摘要'
+  }))
+  await repository.save({
+    jobs: [makeJob('topic-job', { sessionMode: undefined })],
+    sessions: { legacy: 'chat-legacy' },
+    sessionPools: { poolKey: pool },
+    seen: []
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.sessions.legacy, 'chat-legacy')
+  assert.equal(loaded.sessionPools.poolKey.length, STORAGE_LIMITS.maxTopicSessionsPerPool)
+  assert.equal(loaded.sessionPools.poolKey.at(-1).chat, 'chat-9')
+  assert.equal(loaded.sessionPools.poolKey.at(-1).messageIds.length, STORAGE_LIMITS.maxTopicMessageIds)
+  assert.equal(loaded.sessionPools.poolKey.at(-1).messageIds.at(-1), 'm-9-29')
+  assert.deepEqual(loaded.sessionPools.poolKey.at(-1).issueKeys, ['DHRVI-2009'])
+})

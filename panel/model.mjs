@@ -242,7 +242,7 @@ export function canResetJobSession(job, rules = [], activeStatuses = new Set(['q
   if (!job || job.simulated || !job.hasSession || !job.sessionChat) return false
   if (activeStatuses.has(job.status)) return false
   const rule = (rules || []).find(item => item.id === job.ruleId)
-  if (!rule || rule.sessionMode !== 'continuous') return false
+  if (!rule || !['continuous', 'topic'].includes(rule.sessionMode)) return false
   if (job.sessionMapped === false) return false
   return true
 }

@@ -11,7 +11,9 @@ import {
   isDuplicateResend, ackReactionArgs,
   parseTriggerRegex,
   analyzeTranscript, transcriptBaseline, sessionIsBusy,
-  summarizeQuestionForTitle, buildJobChatTitle
+  summarizeQuestionForTitle, buildJobChatTitle,
+  extractQuotedInfo, extractIssueKeys, topicTextSimilarity, hasContinuationCue, pickTopicSessions,
+  diagnoseUnmatchedEvent, TOPIC_SESSION_WINDOW_MS, REJECTION_REASON_LABELS
 } from '../src/core.mjs'
 
 const rule = {
@@ -799,4 +801,67 @@ test('chat titles include sender and cleaned question topic', () => {
     '周四发布 · 发版任务清单｜测试群·Bob：图片反馈'
   )
   assert.equal(summarizeQuestionForTitle('帮看下 导出报表报错'), '帮看下 导出报表报错')
+})
+
+
+test('topic session mode validates and normalizes quoted message metadata', () => {
+  const base = { ...defaults, profile: 'corp:user', rules: [{ ...rule, sessionMode: 'topic' }] }
+  assert.equal(validateConfig(base).rules[0].sessionMode, 'topic')
+  const normalized = normalizeEvent({
+    type: 'user_im_message_receive_o2o',
+    message_id: 'm1',
+    conversation_id: 'cid',
+    sender_open_dingtalk_id: 'alice',
+    content: '还是不行',
+    quotedMessage: { messageId: 'bot-reply-1', text: '请先检查 DHRVI-123 的配置', sender: 'alice' }
+  })
+  assert.equal(normalized.quotedMessage.messageId, 'bot-reply-1')
+  assert.equal(extractQuotedInfo(normalized).text, '请先检查 DHRVI-123 的配置')
+  assert.deepEqual(extractIssueKeys('看下 dhrvi-2003 和 DHRVI-2003，另外 x-1 不算'), ['DHRVI-2003'])
+})
+
+test('pickTopicSessions routes by quote, issue key and recent similar topic', () => {
+  const now = Date.parse('2026-12-19T10:00:00.000Z')
+  const pool = [
+    {
+      chat: 'chat-export', updatedAt: new Date(now - 5 * 60 * 1000).toISOString(),
+      question: '导出报表报错，合同列表导出空白', issueKeys: ['DHRVI-2003'],
+      messageIds: ['m-old-1'], replyMessageIds: ['reply-1']
+    },
+    {
+      chat: 'chat-payroll', updatedAt: new Date(now - 30 * 60 * 1000).toISOString(),
+      question: '薪资档案保存后金额丢失', issueKeys: ['DHRVI-2005'], messageIds: ['m-old-2']
+    }
+  ]
+  assert.equal(pickTopicSessions(pool, { question: '这个问题再看下', quotedMessageId: 'reply-1' }, { now })[0].session.chat, 'chat-export')
+  assert.equal(pickTopicSessions(pool, { question: 'DHRVI-2005 这里又报错了', issueKeys: ['DHRVI-2005'] }, { now })[0].session.chat, 'chat-payroll')
+  assert.deepEqual(pickTopicSessions(pool, { question: 'DHRVI-9999 新问题', issueKeys: ['DHRVI-9999'] }, { now }), [])
+  assert.equal(pickTopicSessions(pool, { question: '导出报表还是空白' }, { now })[0].session.chat, 'chat-export')
+  assert.deepEqual(pickTopicSessions(pool, { question: '部门权限配置打不开' }, { now }), [])
+  assert.deepEqual(pickTopicSessions(pool, { question: '导出报表又空白了' }, { now: now + TOPIC_SESSION_WINDOW_MS + 1000 }), [])
+  assert.ok(topicTextSimilarity('导出报表报错', '导出报表还是报错') > 0.5)
+  assert.equal(hasContinuationCue('还是不行'), true)
+})
+
+test('diagnoseUnmatchedEvent attributes the closest rule without mixing reasons', () => {
+  const rules = [
+    { id: 'a', name: '群规则', enabled: true, kind: 'group', targets: ['g1'], allowedSenders: 'u1', matchMode: 'contains', prefix: 'bug' },
+    { id: 'b', name: '单聊规则', enabled: true, kind: 'direct', targets: ['alice'], matchMode: 'contains', prefix: '问题' }
+  ]
+  const directEvent = {
+    type: 'user_im_message_receive_o2o',
+    message_id: 'm1', conversation_id: 'cid', sender_open_dingtalk_id: 'alice', content: '随便说点'
+  }
+  const directResult = diagnoseUnmatchedEvent(rules, directEvent)
+  assert.match(directResult.reason, new RegExp(REJECTION_REASON_LABELS.prefix))
+  assert.match(directResult.reason, /单聊规则/)
+  const groupOnly = diagnoseUnmatchedEvent([rules[0]], {
+    type: 'user_im_message_receive_group', message_id: 'm2', conversation_id: 'g9',
+    sender_open_dingtalk_id: 'u1', content: 'bug 看下'
+  })
+  assert.match(groupOnly.reason, new RegExp(REJECTION_REASON_LABELS.scope))
+  assert.match(groupOnly.reason, /群规则/)
+  assert.doesNotMatch(groupOnly.reason, /；/)
+  const noRules = diagnoseUnmatchedEvent([{ ...rules[0], enabled: false }], directEvent)
+  assert.equal(noRules.reason, REJECTION_REASON_LABELS.disabled)
 })

@@ -40,6 +40,7 @@ Key behavior:
 - Local simulation runs saved rule → simulated message → Orca Bot → draft in an isolated simulated session without starting listeners, writing real session mappings, or sending to DingTalk. Simulation stays in review even for `auto`/`exec` rules.
 - Session mode per rule:
   - `continuous`: reuse a Bot chat keyed by account + rule + Bot + conversation + sender; probes whether an existing chat is still working before sending and starts a fresh isolated chat if busy; supports per-job reset or clearing all mappings.
+  - `topic`: group messages into Bot chats by quote replies, message identifiers (such as `ABC-123`), or recent similar topics; unseen topics start a fresh named chat; supports per-job reset.
   - `single`: start a fresh Bot chat for every message and do not store a session mapping.
 - Optional per-rule reply instructions (up to 1000 characters) layer with the Bot's `SOUL.md` prompt; they do not grant new local permissions.
 - Different Bots can run concurrently. The same Bot is serial, and the same conversation never overlaps.

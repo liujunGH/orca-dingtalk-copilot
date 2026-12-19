@@ -6,6 +6,11 @@ export const STORAGE_LIMITS = {
   maxSeen: 5000,
   seenChunkSize: 500,
   maxSessions: 200,
+  maxTopicSessions: 200,
+  maxTopicSessionsPerPool: 8,
+  maxTopicMessageIds: 12,
+  maxTopicIssueKeys: 12,
+  maxSessionPoolBytes: 80000,
   historyFieldJsonBytes: 6000,
   valueBudgetBytes: 200000
 }
@@ -112,6 +117,85 @@ function cleanSessions(input) {
   return sessions
 }
 
+function cleanTopicSession(input) {
+  if (!isObject(input)) return null
+  const chat = typeof input.chat === 'string' ? input.chat.trim().slice(0, 256) : ''
+  if (!chat) return null
+  const text = (value, limit) => typeof value === 'string' && value ? value.slice(0, limit) : ''
+  const list = (value, limit) => isStringArray(value)
+    ? [...new Set(value.map(item => item.trim()).filter(Boolean))].slice(-limit)
+    : []
+  const issueKeys = Array.isArray(input.issueKeys)
+    ? [...new Set(input.issueKeys.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim().toUpperCase()))].slice(0, STORAGE_LIMITS.maxTopicIssueKeys)
+    : []
+  const updatedAt = typeof input.updatedAt === 'string' && Number.isFinite(Date.parse(input.updatedAt))
+    ? input.updatedAt
+    : '1970-01-01T00:00:00.000Z'
+  const session = {
+    chat,
+    updatedAt,
+    ...(text(input.title, 200) ? { title: text(input.title, 200) } : {}),
+    ...(text(input.question, 400) ? { question: text(input.question, 400) } : {}),
+    ...(text(input.lastReply, 400) ? { lastReply: text(input.lastReply, 400) } : {}),
+    ...(issueKeys.length ? { issueKeys } : {}),
+    ...(list(input.messageIds, STORAGE_LIMITS.maxTopicMessageIds).length ? { messageIds: list(input.messageIds, STORAGE_LIMITS.maxTopicMessageIds) } : {}),
+    ...(list(input.replyMessageIds, STORAGE_LIMITS.maxTopicMessageIds).length ? { replyMessageIds: list(input.replyMessageIds, STORAGE_LIMITS.maxTopicMessageIds) } : {})
+  }
+  return session
+}
+
+export function cleanSessionPools(input) {
+  const pools = {}
+  if (!isObject(input)) return pools
+  const collected = []
+  for (const [key, value] of Object.entries(input)) {
+    if (typeof key !== 'string' || !key || !Array.isArray(value)) continue
+    const sessions = []
+    for (const item of value) {
+      const session = cleanTopicSession(item)
+      if (!session) continue
+      const existing = sessions.findIndex(entry => entry.chat === session.chat)
+      if (existing >= 0) sessions.splice(existing, 1)
+      sessions.push(session)
+    }
+    sessions.sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt))
+    const kept = sessions.slice(-STORAGE_LIMITS.maxTopicSessionsPerPool)
+    if (!kept.length) continue
+    pools[key] = kept
+    for (const session of kept) collected.push({ key, updatedAt: Date.parse(session.updatedAt) || 0 })
+  }
+  if (collected.length > STORAGE_LIMITS.maxTopicSessions) {
+    collected.sort((a, b) => a.updatedAt - b.updatedAt)
+    const remove = collected.slice(0, collected.length - STORAGE_LIMITS.maxTopicSessions)
+    for (const item of remove) {
+      const list = pools[item.key]
+      if (!list) continue
+      const index = list.findIndex(session => (Date.parse(session.updatedAt) || 0) === item.updatedAt)
+      if (index >= 0) list.splice(index, 1)
+      if (!list.length) delete pools[item.key]
+    }
+  }
+  while (jsonBytes(pools) > STORAGE_LIMITS.maxSessionPoolBytes) {
+    let oldestKey = ''
+    let oldestAt = Infinity
+    for (const [key, sessions] of Object.entries(pools)) {
+      for (const session of sessions) {
+        const at = Date.parse(session.updatedAt) || 0
+        if (at < oldestAt) {
+          oldestAt = at
+          oldestKey = key
+        }
+      }
+    }
+    if (!oldestKey) break
+    const list = pools[oldestKey]
+    list.sort((a, b) => (Date.parse(a.updatedAt) || 0) - (Date.parse(b.updatedAt) || 0))
+    list.shift()
+    if (!list.length) delete pools[oldestKey]
+  }
+  return pools
+}
+
 function isStringArray(value) {
   return Array.isArray(value) && value.every(item => typeof item === 'string')
 }
@@ -146,6 +230,10 @@ function validStoredJob(job, expectedId) {
     (job.reviewNote === undefined || typeof job.reviewNote === 'string') &&
     (job.manualInterjection === undefined || typeof job.manualInterjection === 'boolean') &&
     optionalStringArray(job, 'sourceMessageIds') &&
+    optionalStringArray(job, 'issueKeys') &&
+    (job.quotedMessageId === undefined || typeof job.quotedMessageId === 'string') &&
+    (job.quotedText === undefined || typeof job.quotedText === 'string') &&
+    (job.replyMessageId === undefined || typeof job.replyMessageId === 'string') &&
     optionalStringArray(job, 'mediaFiles') &&
     optionalStringArray(job, 'mediaErrors') &&
     (job.mediaRefs === undefined || isMediaRefArray(job.mediaRefs)) &&
@@ -184,6 +272,10 @@ function normalizeLegacyJob(job) {
     ...(typeof job.reviewNote === 'string' && job.reviewNote ? { reviewNote: job.reviewNote } : {}),
     ...(job.manualInterjection === true ? { manualInterjection: true } : {}),
     ...(isStringArray(job.sourceMessageIds) ? { sourceMessageIds: job.sourceMessageIds.filter(value => typeof value === 'string') } : {}),
+    ...(isStringArray(job.issueKeys) ? { issueKeys: job.issueKeys.filter(value => typeof value === 'string') } : {}),
+    ...(typeof job.quotedMessageId === 'string' && job.quotedMessageId ? { quotedMessageId: job.quotedMessageId } : {}),
+    ...(typeof job.quotedText === 'string' && job.quotedText ? { quotedText: job.quotedText } : {}),
+    ...(typeof job.replyMessageId === 'string' && job.replyMessageId ? { replyMessageId: job.replyMessageId } : {}),
     ...(isStringArray(job.mediaFiles) ? { mediaFiles: job.mediaFiles } : {}),
     ...(isStringArray(job.mediaErrors) ? { mediaErrors: job.mediaErrors } : {}),
     ...(isMediaRefArray(job.mediaRefs) ? { mediaRefs: job.mediaRefs } : {})
@@ -259,6 +351,7 @@ export function createRuntimeRepository(storage) {
         ? seen.slice(seen.length - STORAGE_LIMITS.maxSeen)
         : seen
       const sessions = cleanSessions(state.sessions)
+      const sessionPools = cleanSessionPools(state.sessionPools)
       const limitedJobs = pruneJobs(jobs)
       previousIds = new Set(jobIds)
       previousSeenChunks = chunkCount
@@ -267,10 +360,11 @@ export function createRuntimeRepository(storage) {
         jobIds,
         seenChunks: chunkCount,
         seenCount: limitedSeen.length,
-        sessions
+        sessions,
+        sessionPools
       })
       await cleanupOrphans(jobIds, chunkCount)
-      return { jobs: limitedJobs, sessions, seen: limitedSeen, migrated: false }
+      return { jobs: limitedJobs, sessions, sessionPools, seen: limitedSeen, migrated: false }
     }
 
     const legacy = await storage.get(LEGACY_RUNTIME_KEY)
@@ -288,12 +382,13 @@ export function createRuntimeRepository(storage) {
       return {
         jobs: pruneJobs(jobs),
         sessions: cleanSessions(legacy.sessions),
+        sessionPools: cleanSessionPools(legacy.sessionPools),
         seen,
         migrated: true
       }
     }
 
-    return { jobs: [], sessions: {}, seen: [], migrated: false }
+    return { jobs: [], sessions: {}, sessionPools: {}, seen: [], migrated: false }
   }
 
   async function write(snapshot) {
@@ -332,7 +427,8 @@ export function createRuntimeRepository(storage) {
       jobIds,
       seenChunks: chunks.length,
       seenCount: snapshot.seen.length,
-      sessions: snapshot.sessions
+      sessions: snapshot.sessions,
+      sessionPools: snapshot.sessionPools || {}
     }
     if (jsonBytes(state) > STORAGE_LIMITS.valueBudgetBytes) {
       throw new Error('插件索引超过存储预算')
@@ -376,6 +472,7 @@ export function createRuntimeRepository(storage) {
     const snapshot = {
       jobs: clone(runtime.jobs),
       sessions: clone(runtime.sessions),
+      sessionPools: cleanSessionPools(runtime.sessionPools || {}),
       seen: runtime.seen.slice(-STORAGE_LIMITS.maxSeen)
     }
     const run = chain.catch(() => {}).then(() => write(snapshot))
