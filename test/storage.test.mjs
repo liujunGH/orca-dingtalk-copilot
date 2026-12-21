@@ -220,3 +220,21 @@ test('persists bounded topic session pools alongside legacy session mappings', a
   assert.equal(loaded.sessionPools.poolKey.at(-1).messageIds.at(-1), 'm-9-29')
   assert.deepEqual(loaded.sessionPools.poolKey.at(-1).issueKeys, ['DHRVI-2009'])
 })
+
+test('persists manualTrigger across reload and rejects invalid manualTrigger values', async () => {
+  const storage = memoryStorage()
+  await createRuntimeRepository(storage).save({
+    jobs: [makeJob('manual1', { status: 'review', manualTrigger: true })],
+    sessions: {},
+    seen: []
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.jobs.length, 1)
+  assert.equal(loaded.jobs[0].manualTrigger, true)
+  await storage.set('job.badmanual', {
+    ...makeJob('badmanual'),
+    manualTrigger: 'yes'
+  })
+  const invalid = await createRuntimeRepository(storage).load()
+  assert.equal(invalid.jobs.some(job => job.id === 'badmanual'), false)
+})

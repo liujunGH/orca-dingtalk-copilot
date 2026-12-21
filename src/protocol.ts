@@ -21,7 +21,7 @@ export type Job = {
   answer: string; status: string; createdAt: string; historyTrimmed?: boolean
   simulated?: boolean; senderName?: string; conversationName?: string; hasSession?: boolean
   sessionMapped?: boolean; sessionChat?: string; error?: string; errorStage?: string
-  auto?: boolean; autoHeld?: 'cooldown' | 'daily-limit'; execOnly?: boolean
+  auto?: boolean; autoHeld?: 'cooldown' | 'daily-limit'; execOnly?: boolean; manualTrigger?: boolean
   sourceMessageIds?: string[]; mediaRefs?: MediaRef[]
   mediaFiles?: string[]; mediaErrors?: string[]
   requestId?: string; manualInterjection?: boolean; reviewNote?: string
@@ -42,9 +42,9 @@ export type ProfileOption = {
   auth?: 'expired' | 'expiring'; authMessage?: string
 }
 export type DiagnosticEntry = {
-  at: string; conversation: string; sender?: string; senderName?: string
-  conversationName?: string; ruleName?: string; reason: string; preview?: string
-  messageId?: string
+  id?: string; at: string; conversation: string; sender?: string; senderName?: string
+  conversationName?: string; ruleName?: string; suggestedRuleId?: string; triggerable?: boolean
+  reason: string; preview?: string; messageId?: string
 }
 export type InspectResult = {
   profiles: ProfileOption[]
@@ -103,6 +103,7 @@ declare module 'orca' {
       output: { people: PersonOption[]; issues?: string[] }
     }
     'bridge.simulate': { input: { ruleId?: string; content: string }; output: Snapshot }
+    'bridge.triggerDiagnostic': { input: { id: string; ruleId: string }; output: Snapshot }
   }
   interface PluginPanelEvents { 'bridge.changed': Snapshot; 'bridge.navigate': { tab: string } }
 }

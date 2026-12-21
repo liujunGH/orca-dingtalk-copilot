@@ -13,7 +13,8 @@ import {
   analyzeTranscript, transcriptBaseline, sessionIsBusy,
   summarizeQuestionForTitle, buildJobChatTitle,
   extractQuotedInfo, extractIssueKeys, topicTextSimilarity, hasContinuationCue, pickTopicSessions,
-  diagnoseUnmatchedEvent, TOPIC_SESSION_WINDOW_MS, REJECTION_REASON_LABELS
+  diagnoseUnmatchedEvent, TOPIC_SESSION_WINDOW_MS, REJECTION_REASON_LABELS,
+  eventSafetyReason, manualTriggerQuestion, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_PAYLOAD_BYTES
 } from '../src/core.mjs'
 
 const rule = {
@@ -864,4 +865,22 @@ test('diagnoseUnmatchedEvent attributes the closest rule without mixing reasons'
   assert.doesNotMatch(groupOnly.reason, /；/)
   const noRules = diagnoseUnmatchedEvent([{ ...rules[0], enabled: false }], directEvent)
   assert.equal(noRules.reason, REJECTION_REASON_LABELS.disabled)
+  assert.equal(directResult.ruleId, 'b')
+  assert.equal(noRules.ruleId, 'a')
+})
+
+test('manual trigger safety and question helpers preserve raw content and enforce bounds', () => {
+  assert.equal(MAX_DIAGNOSTICS, 50)
+  assert.equal(MAX_DIAGNOSTIC_PAYLOAD_BYTES, 128 * 1024)
+  assert.equal(eventSafetyReason(event), null)
+  assert.equal(eventSafetyReason({ ...event, content: '   ' }), 'invalid')
+  assert.equal(eventSafetyReason({ ...event, message_id: undefined }), 'invalid')
+  assert.equal(eventSafetyReason({ ...event, messageAiSendFlag: true }), 'ai-tag')
+  assert.equal(eventSafetyReason({ ...event, content: '【AI助手回复，非本人】hello' }), 'ai-tag')
+  assert.equal(matchContent(rule, '#ai hello', 'prefix').question, 'hello')
+  assert.equal(manualTriggerQuestion(rule, { ...event, content: '#ai 精简问题' }), '精简问题')
+  assert.equal(manualTriggerQuestion({ ...rule, matchMode: 'contains', prefix: 'bug' }, { ...event, content: '  看下 bug 详情  ' }), '看下 bug 详情')
+  assert.equal(manualTriggerQuestion(rule, { ...event, content: '  未命中前缀保留原文  ' }), '未命中前缀保留原文')
+  assert.equal(manualTriggerQuestion(rule, { ...event, content: '   ' }), '')
+  assert.equal(manualTriggerQuestion(rule, { ...event, content: '字'.repeat(16001) }), '')
 })

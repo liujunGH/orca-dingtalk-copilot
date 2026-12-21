@@ -238,6 +238,34 @@ export function formatJobMeta(job, { labels = {}, groups = [], timeText = '' } =
   return names.join(' · ')
 }
 
+export function diagnosticRuleLabel(rule) {
+  const name = rule?.name || '未命名规则'
+  const mode = rule?.mode === 'auto' ? '自动→强制审核' : rule?.mode === 'exec' ? '仅执行' : '审核'
+  const bot = rule?.bot ? `Bot: ${rule.bot}` : '未设置 Bot'
+  return `${name}（${mode} · ${bot}${rule?.enabled ? '' : ' · 已停用'}）`
+}
+
+export function diagnosticRuleActionHint(rule) {
+  if (!rule) return '请选择一条规则后再手动触发。'
+  if (!String(rule.bot || '').trim()) return '该规则未设置 Orca Bot，无法手动触发；请先在规则页补全并保存。'
+  const disabled = rule.enabled ? '' : '该规则当前已停用，仍可手动触发。'
+  if (rule.mode === 'auto') {
+    return `${disabled}将使用 Bot「${rule.bot}」处理并生成回复；自动规则手动触发后会强制进入待审核，不会自动发送。`
+  }
+  if (rule.mode === 'exec') {
+    return `${disabled}将使用 Bot「${rule.bot}」仅执行任务，完成后不回钉钉，也不贴「收到」表情。`
+  }
+  return `${disabled}将使用 Bot「${rule.bot}」生成回复草稿，需审核后才会发送到钉钉。`
+}
+
+export function defaultDiagnosticRuleId(entry, rules = []) {
+  const list = Array.isArray(rules) ? rules : []
+  return (list.find(rule => rule?.id === entry?.suggestedRuleId)?.id) ||
+    (list.find(rule => rule?.enabled)?.id) ||
+    list[0]?.id ||
+    ''
+}
+
 export function canResetJobSession(job, rules = [], activeStatuses = new Set(['queued', 'working', 'sending'])) {
   if (!job || job.simulated || !job.hasSession || !job.sessionChat) return false
   if (activeStatuses.has(job.status)) return false

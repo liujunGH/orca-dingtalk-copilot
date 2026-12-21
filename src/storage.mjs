@@ -229,6 +229,7 @@ function validStoredJob(job, expectedId) {
     (job.requestId === undefined || typeof job.requestId === 'string') &&
     (job.reviewNote === undefined || typeof job.reviewNote === 'string') &&
     (job.manualInterjection === undefined || typeof job.manualInterjection === 'boolean') &&
+    (job.manualTrigger === undefined || typeof job.manualTrigger === 'boolean') &&
     optionalStringArray(job, 'sourceMessageIds') &&
     optionalStringArray(job, 'issueKeys') &&
     (job.quotedMessageId === undefined || typeof job.quotedMessageId === 'string') &&
@@ -271,6 +272,7 @@ function normalizeLegacyJob(job) {
     ...(typeof job.requestId === 'string' && job.requestId ? { requestId: job.requestId } : {}),
     ...(typeof job.reviewNote === 'string' && job.reviewNote ? { reviewNote: job.reviewNote } : {}),
     ...(job.manualInterjection === true ? { manualInterjection: true } : {}),
+    ...(job.manualTrigger === true ? { manualTrigger: true } : {}),
     ...(isStringArray(job.sourceMessageIds) ? { sourceMessageIds: job.sourceMessageIds.filter(value => typeof value === 'string') } : {}),
     ...(isStringArray(job.issueKeys) ? { issueKeys: job.issueKeys.filter(value => typeof value === 'string') } : {}),
     ...(typeof job.quotedMessageId === 'string' && job.quotedMessageId ? { quotedMessageId: job.quotedMessageId } : {}),

@@ -1,6 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Config, DiagnosticEntry, InspectResult, Job, JobCounts, PersonOption, Rule, Snapshot } from './protocol'
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +12,10 @@ import {
   AGGREGATION,
   MAX_MESSAGE_CHARS,
   MAX_LISTENER_SCOPES,
+  MAX_DIAGNOSTICS,
+  MAX_DIAGNOSTIC_CONTENT_CHARS,
+  MAX_DIAGNOSTIC_PAYLOAD_BYTES,
+  MAX_DIAGNOSTIC_PAYLOADS_BYTES,
   defaults,
   validateConfig,
   migrateLegacyConfig,
@@ -50,7 +55,9 @@ import {
   extractQuotedInfo,
   extractIssueKeys,
   pickTopicSessions,
-  diagnoseUnmatchedEvent
+  diagnoseUnmatchedEvent,
+  eventSafetyReason,
+  manualTriggerQuestion
 } from './core.mjs'
 import {
   STORAGE_LIMITS,
@@ -103,6 +110,12 @@ type MediaRef = {
   label?: string
 }
 
+type DiagnosticReplay = {
+  profile: string
+  event: any
+  bytes: number
+}
+
 type MessageBatch = {
   key: string
   rule: Rule
@@ -120,7 +133,6 @@ type MessageBatch = {
 const ACTIVE_STATUSES = new Set(['queued', 'working', 'sending'])
 const TERMINAL_STATUSES = new Set(['sent', 'rejected', 'simulated', 'cancelled', 'executed'])
 const BRIDGE_SENDER = 'dingtalk-personal-copilot'
-const MAX_DIAGNOSTICS = 20
 const ERROR_STAGE_LABELS: Record<string, string> = {
   bot: 'Bot 调用失败',
   timeout: '等待 Bot 超时',
@@ -199,6 +211,9 @@ export default async function activate(orca: OrcaWorkerApi) {
   const activeBots = new Set<string>()
   const activeConversations = new Set<string>()
   const diagnostics: DiagnosticEntry[] = []
+  const diagnosticPayloads = new Map<string, DiagnosticReplay>()
+  const triggeringDiagnostics = new Set<string>()
+  let diagnosticPayloadByteTotal = 0
   const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const reconnectFailures = new Map<string, number>()
   const lastAutoAt = new Map<string, number>()
@@ -296,6 +311,41 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   const diagnosticSeen = new Map<string, number>()
   const DIAGNOSTIC_DEDUPE_MS = 60 * 1000
+
+  const dropDiagnosticAt = (index: number) => {
+    const [entry] = diagnostics.splice(index, 1)
+    if (!entry?.id) return
+    const payload = diagnosticPayloads.get(entry.id)
+    if (!payload) return
+    diagnosticPayloads.delete(entry.id)
+    diagnosticPayloadByteTotal -= payload.bytes
+  }
+
+  const removeDiagnosticById = (id: string) => {
+    const index = diagnostics.findIndex(entry => entry.id === id)
+    if (index >= 0) dropDiagnosticAt(index)
+  }
+
+  const captureDiagnosticPayload = (event: any): DiagnosticReplay | null => {
+    if (!event || event.simulated === true) return null
+    if (!config.profile) return null
+    if (eventSafetyReason(event)) return null
+    const normalized = normalizeEvent(event)
+    if (!normalized) return null
+    if (selfOpenId && normalized.sender_open_dingtalk_id === selfOpenId) return null
+    if (typeof normalized.content !== 'string' || normalized.content.length > MAX_DIAGNOSTIC_CONTENT_CHARS) return null
+    let cloned: any
+    try {
+      cloned = JSON.parse(JSON.stringify(normalized))
+    } catch {
+      return null
+    }
+    const payload = { profile: config.profile, event: cloned }
+    const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8')
+    if (bytes > MAX_DIAGNOSTIC_PAYLOAD_BYTES) return null
+    return { ...payload, bytes }
+  }
+
   const pushDiagnostic = (event: any, reason: string, extra: Partial<DiagnosticEntry> = {}) => {
     const conversation = typeof event?.conversation_id === 'string' ? event.conversation_id.slice(0, 120) : ''
     const preview = typeof event?.content === 'string' ? event.content.replace(/\s+/g, ' ').trim().slice(0, 100) : ''
@@ -320,21 +370,46 @@ export default async function activate(orca: OrcaWorkerApi) {
       }
     }
     const conversationName = discoveredNames.get(config.profile)?.get(conversation) || config.labels?.[conversation]
+    const entryId = randomUUID()
+    const payload = captureDiagnosticPayload(event)
     diagnostics.unshift({
       at: new Date().toISOString(),
       conversation,
       reason,
+      ...extra,
+      id: entryId,
       ...(sender ? { sender } : {}),
       ...(senderName ? { senderName } : {}),
       ...(conversationName ? { conversationName: conversationName.slice(0, 120) } : {}),
       ...(preview ? { preview } : {}),
       ...(messageId ? { messageId } : {}),
-      ...extra
+      triggerable: Boolean(payload)
     })
-    if (diagnostics.length > MAX_DIAGNOSTICS) diagnostics.length = MAX_DIAGNOSTICS
+    if (payload) {
+      diagnosticPayloads.set(entryId, payload)
+      diagnosticPayloadByteTotal += payload.bytes
+    }
+    while (diagnostics.length > MAX_DIAGNOSTICS) dropDiagnosticAt(diagnostics.length - 1)
+    while (diagnosticPayloadByteTotal > MAX_DIAGNOSTIC_PAYLOADS_BYTES) {
+      let oldestIndex = -1
+      for (let index = diagnostics.length - 1; index >= 0; index -= 1) {
+        if (diagnostics[index].id && diagnosticPayloads.has(diagnostics[index].id!)) {
+          oldestIndex = index
+          break
+        }
+      }
+      if (oldestIndex < 0) break
+      dropDiagnosticAt(oldestIndex)
+    }
   }
 
-  const diagnoseUnmatched = (event: any): string => diagnoseUnmatchedEvent(config.rules, event).reason
+  const diagnoseUnmatched = (event: any) => diagnoseUnmatchedEvent(config.rules, event)
+  const pushDiagnosis = (event: any, diagnosis: { reason: string; ruleName?: string; ruleId?: string }) => {
+    pushDiagnostic(event, diagnosis.reason, {
+      ...(diagnosis.ruleName ? { ruleName: diagnosis.ruleName } : {}),
+      ...(diagnosis.ruleId ? { suggestedRuleId: diagnosis.ruleId } : {})
+    })
+  }
 
   const post = () => {
     try { orca.panels.post('bridge.changed', snapshot()) } catch {}
@@ -745,7 +820,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
 
   const autoHoldReason = (job: Job, rule: Rule): 'cooldown' | 'daily-limit' | null => {
-    if (rule.mode !== 'auto' || job.simulated) return null
+    if (rule.mode !== 'auto' || job.simulated || job.manualTrigger) return null
     const now = Date.now()
     const cooldown = config.autoCooldownSeconds ?? 0
     if (cooldown > 0) {
@@ -778,7 +853,14 @@ export default async function activate(orca: OrcaWorkerApi) {
     post()
   }
 
-  const isExecJob = (job: Job, rule?: Rule | null) => job.execOnly === true || rule?.mode === 'exec'
+  const isExecJob = (job: Job, rule?: Rule | null) => job.execOnly === true || (!job.manualTrigger && rule?.mode === 'exec')
+
+  const ensureManualReviewNote = (job: Job, rule?: Rule | null) => {
+    if (!job.manualTrigger || job.manualInterjection || job.reviewNote) return
+    job.reviewNote = rule?.mode === 'auto'
+      ? '手动触发的自动规则已强制进入待审核，不会自动发送。'
+      : '手动触发任务已生成回复，需审核后才会发送。'
+  }
 
   function jobsConflictInSession(job: Job, other: Job, rule: Rule) {
     if (sessionKey(job) !== sessionKey(other)) return false
@@ -793,6 +875,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   async function processJob(job: Job, rule: Rule, signal: AbortSignal) {
     const execOnly = isExecJob(job, rule)
     if (execOnly) job.execOnly = true
+    if (job.manualTrigger) delete job.auto
     job.status = 'working'
     delete job.error
     delete job.errorStage
@@ -971,11 +1054,14 @@ export default async function activate(orca: OrcaWorkerApi) {
         job.manualInterjection = true
         job.reviewNote = '检测到该会话中有人工插话，已自动转为待审核，不会自动发送。'
       }
+      ensureManualReviewNote(job, rule)
       notice = job.simulated
         ? '模拟回复已生成；请核对，不会发送到钉钉。'
         : manualInterjection
           ? '检测到会话中有人工插话，已转为待审核。'
-          : 'Bot 已回复，请审核后发送。'
+          : job.manualTrigger
+            ? '手动触发任务已生成回复，等待审核发送。'
+            : 'Bot 已回复，请审核后发送。'
       try {
         await persist()
       } catch {
@@ -984,7 +1070,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       }
       post()
       if (job.simulated) return
-      if (rule.mode === 'auto' && !manualInterjection) {
+      if (rule.mode === 'auto' && !manualInterjection && !job.manualTrigger) {
         const held = autoHoldReason(job, rule)
         if (held) {
           job.autoHeld = held
@@ -1055,7 +1141,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     if (taskControl.signal.aborted) return
     for (let index = 0; index < pending.length;) {
       const job = pending[index]
-      const rule = config.rules.find(item => item.id === job.ruleId && item.enabled)
+      const rule = config.rules.find(item => item.id === job.ruleId && (item.enabled || job.manualTrigger === true))
       if (!rule) {
         pending.splice(index, 1)
         markRuleUnavailable(job)
@@ -1137,25 +1223,30 @@ export default async function activate(orca: OrcaWorkerApi) {
       sourceMessageIds?: string[]
       mediaRefs?: MediaRef[]
       simulated?: boolean
+      manualTrigger?: boolean
       quoted?: { messageId?: string; text?: string } | null
+      beforePost?: () => void
     } = {}
-  ) => {
+  ): Promise<{ created: true; job: Job } | { created: false; reason: 'duplicate' | 'resent' | 'unknown-session' | 'queue-full' | 'storage' }> => {
     const simulated = Boolean(extras.simulated)
+    const manualTrigger = Boolean(extras.manualTrigger)
     const id = jobKey(config.profile, event)
     if (seen.includes(id) || jobs.some(job => job.id === id)) {
-      if (!simulated) pushDiagnostic(event, REJECTION_REASON_LABELS.duplicate, { ruleName: rule.name })
-      return false
+      if (!simulated && !manualTrigger) {
+        pushDiagnostic(event, REJECTION_REASON_LABELS.duplicate, { ruleName: rule.name, suggestedRuleId: rule.id })
+      }
+      return { created: false, reason: 'duplicate' }
     }
-    if (!simulated && isDuplicateResend({
+    if (!simulated && !manualTrigger && isDuplicateResend({
       profile: config.profile,
       conversation: event.conversation_id,
       sender: event.sender_open_dingtalk_id,
       question,
       mediaRefs: extras.mediaRefs ?? []
     }, jobs, rule)) {
-      pushDiagnostic(event, REJECTION_REASON_LABELS.resent, { ruleName: rule.name })
+      pushDiagnostic(event, REJECTION_REASON_LABELS.resent, { ruleName: rule.name, suggestedRuleId: rule.id })
       post()
-      return false
+      return { created: false, reason: 'resent' }
     }
     const quoted = extras.quoted ?? extractQuotedInfo(event)
     const issueKeys = extractIssueKeys(question, typeof event?.content === 'string' ? event.content : '', quoted?.text || '')
@@ -1175,17 +1266,19 @@ export default async function activate(orca: OrcaWorkerApi) {
       })
       : jobs.some(job => job.status === 'unknown' && sessionKey(job) === key)
     if (!simulated && rule.sessionMode !== 'single' && unknownConflict) {
-      pushDiagnostic(event, REJECTION_REASON_LABELS['unknown-session'], { ruleName: rule.name })
+      if (manualTrigger) return { created: false, reason: 'unknown-session' }
+      pushDiagnostic(event, REJECTION_REASON_LABELS['unknown-session'], { ruleName: rule.name, suggestedRuleId: rule.id })
       notice = '该会话有待确认任务，新消息未交给 Bot；请核实后解除待确认。'
       post()
-      return false
+      return { created: false, reason: 'unknown-session' }
     }
     const unfinished = jobs.filter(job => !TERMINAL_STATUSES.has(job.status)).length
     if (pending.length >= STORAGE_LIMITS.maxUnfinished || unfinished >= STORAGE_LIMITS.maxUnfinished) {
-      if (!simulated) pushDiagnostic(event, REJECTION_REASON_LABELS['queue-full'], { ruleName: rule.name })
+      if (manualTrigger) return { created: false, reason: 'queue-full' }
+      if (!simulated) pushDiagnostic(event, REJECTION_REASON_LABELS['queue-full'], { ruleName: rule.name, suggestedRuleId: rule.id })
       notice = '待处理列表已满，请先审核或忽略；新消息未处理。'
       post()
-      return false
+      return { created: false, reason: 'queue-full' }
     }
     rememberSeen(seen, id)
     const job: Job = {
@@ -1202,6 +1295,10 @@ export default async function activate(orca: OrcaWorkerApi) {
       status: 'queued',
       createdAt: new Date().toISOString(),
       ...(rule.mode === 'exec' ? { execOnly: true } : {}),
+      ...(manualTrigger ? { manualTrigger: true } : {}),
+      ...(manualTrigger && rule.mode === 'auto'
+        ? { reviewNote: '手动触发的自动规则已强制进入待审核，不会自动发送。' }
+        : {}),
       ...(simulated ? { simulated: true } : {}),
       ...(issueKeys.length ? { issueKeys } : {}),
       ...(typeof quoted?.messageId === 'string' && quoted.messageId ? { quotedMessageId: quoted.messageId.slice(0, 256) } : {}),
@@ -1218,20 +1315,32 @@ export default async function activate(orca: OrcaWorkerApi) {
     jobs.unshift(job)
     jobs = pruneJobs(jobs)
     pending.push(job)
-    notice = simulated ? '已接收模拟消息，等待 Bot 处理。' : '已接收消息，等待 Bot 处理。'
+    notice = simulated
+      ? '已接收模拟消息，等待 Bot 处理。'
+      : manualTrigger
+        ? '已手动触发消息，等待 Bot 处理。'
+        : '已接收消息，等待 Bot 处理。'
     try {
       await persist()
     } catch {
       const index = pending.indexOf(job)
       if (index >= 0) pending.splice(index, 1)
-      job.status = 'unknown'
+      if (manualTrigger) {
+        const jobIndex = jobs.indexOf(job)
+        if (jobIndex >= 0) jobs.splice(jobIndex, 1)
+        const seenIndex = seen.indexOf(id)
+        if (seenIndex >= 0) seen.splice(seenIndex, 1)
+      } else {
+        job.status = 'unknown'
+      }
       await halt('插件存储写入失败，已停止监听。', { preserveErrors: true })
-      return false
+      return { created: false, reason: 'storage' }
     }
+    try { extras.beforePost?.() } catch {}
     post()
-    if (!simulated) sendAckReaction(rule, job.conversation, job.message)
+    if (!simulated && !manualTrigger) sendAckReaction(rule, job.conversation, job.message)
     pumpQueue()
-    return true
+    return { created: true, job }
   }
 
   const bufferedFromEvent = (event: any): BufferedEvent => ({
@@ -1300,7 +1409,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     if (!anchor) return
     const anchorId = jobKey(config.profile, anchor.event)
     if (seen.includes(anchorId) || jobs.some(job => job.id === anchorId)) {
-      pushDiagnostic(anchor.event, REJECTION_REASON_LABELS.duplicate, { ruleName: batch.rule.name })
+      pushDiagnostic(anchor.event, REJECTION_REASON_LABELS.duplicate, {
+        ruleName: batch.rule.name,
+        suggestedRuleId: batch.rule.id
+      })
       return
     }
     const single = combined.length === 1 && batch.lookback.length === 0
@@ -1334,17 +1446,17 @@ export default async function activate(orca: OrcaWorkerApi) {
         break
       }
     }
-    const created = await createJobRecord(batch.rule, anchor.event, question, {
+    const outcome = await createJobRecord(batch.rule, anchor.event, question, {
       sourceMessageIds: combined.map(item => item.messageId),
       mediaRefs: refs,
       quoted
     })
-    if (created) {
+    if (outcome.created) {
       let removedDiag = false
       for (let index = diagnostics.length - 1; index >= 0; index -= 1) {
         const entry = diagnostics[index]
         if (entry.messageId && consumed.has(entry.messageId)) {
-          diagnostics.splice(index, 1)
+          dropDiagnosticAt(index)
           removedDiag = true
         }
       }
@@ -1363,7 +1475,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     const validFields = ['message_id', 'conversation_id', 'sender_open_dingtalk_id', 'content']
       .every(field => typeof event[field] === 'string' && event[field].trim())
     if (!validFields) {
-      if (!simulated) pushDiagnostic(event, diagnoseUnmatched(event))
+      if (!simulated) pushDiagnosis(event, diagnoseUnmatched(event))
       return
     }
     if (simulated) {
@@ -1384,7 +1496,7 @@ export default async function activate(orca: OrcaWorkerApi) {
           return
         }
       }
-      pushDiagnostic(event, diagnoseUnmatched(event))
+      pushDiagnosis(event, diagnoseUnmatched(event))
       return
     }
     const content = typeof event.content === 'string' ? event.content : ''
@@ -1410,7 +1522,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         return
       }
       bufferRecentMessage(key, buffered)
-      pushDiagnostic(event, diagnoseUnmatched(event))
+      pushDiagnosis(event, diagnoseUnmatched(event))
       return
     }
     if (activeBatch) {
@@ -2060,6 +2172,141 @@ export default async function activate(orca: OrcaWorkerApi) {
     return snapshot()
   })
 
+  const claimRecentMessage = (key: string, messageId: string): BufferedEvent[] | null => {
+    const list = recentMessages.get(key)
+    if (!Array.isArray(list) || !list.some(item => item.messageId === messageId)) return null
+    const backup = [...list]
+    const remaining = list.filter(item => item.messageId !== messageId)
+    if (remaining.length) recentMessages.set(key, remaining)
+    else recentMessages.delete(key)
+    return backup
+  }
+
+  const restoreRecentMessages = (key: string, backup: BufferedEvent[] | null) => {
+    if (!backup?.length) return
+    const merged = new Map<string, BufferedEvent>()
+    for (const item of backup) merged.set(item.messageId, item)
+    for (const item of recentMessages.get(key) || []) merged.set(item.messageId, item)
+    const cutoff = Date.now() - AGGREGATION.bufferTtlMs
+    const kept = [...merged.values()]
+      .filter(item => item.at >= cutoff)
+      .sort((a, b) => a.at - b.at)
+      .slice(-AGGREGATION.maxBufferMessages)
+    if (kept.length) recentMessages.set(key, kept)
+    else recentMessages.delete(key)
+  }
+
+  const collectReplayMediaRefs = (event: any): MediaRef[] => {
+    const refs: MediaRef[] = []
+    const seen = new Set<string>()
+    const add = (value: any) => {
+      if (!value || typeof value !== 'object') return
+      const mediaId = typeof value.mediaId === 'string' ? value.mediaId.trim() : ''
+      if (!mediaId || mediaId.length > 2048) return
+      const messageId = typeof value.messageId === 'string' && value.messageId.trim()
+        ? value.messageId.trim()
+        : event.message_id
+      const conversationId = typeof value.conversationId === 'string' && value.conversationId.trim()
+        ? value.conversationId.trim()
+        : event.conversation_id
+      const key = `${messageId}\0${mediaId}`
+      if (seen.has(key)) return
+      seen.add(key)
+      const label = typeof value.label === 'string' && value.label ? value.label : undefined
+      refs.push({
+        mediaId,
+        messageId,
+        conversationId,
+        ...(label ? { label } : {})
+      })
+    }
+    for (const ref of extractMediaRefs(event)) add(ref)
+    if (Array.isArray(event.mediaRefs)) for (const ref of event.mediaRefs) add(ref)
+    return refs.slice(0, 12)
+  }
+
+  const manualJobFailureText = (reason: string) => {
+    if (reason === 'duplicate') return '该消息已创建过任务（重复消息），未再次入队。'
+    if (reason === 'unknown-session') return '该会话仍有待确认任务，请先核实并解除待确认后再手动触发。'
+    if (reason === 'queue-full') return '待处理任务已达上限，请先审核、忽略或清理后再手动触发。'
+    if (reason === 'storage') return '任务保存失败，无法手动触发；请检查插件存储。'
+    return '手动触发未能创建任务，请稍后重试。'
+  }
+
+  orca.panels.handle('bridge.triggerDiagnostic', async input => {
+    const diagnosticId = typeof input?.id === 'string' ? input.id.trim() : ''
+    const chosenRuleId = typeof input?.ruleId === 'string' ? input.ruleId.trim() : ''
+    if (!diagnosticId) throw new Error('请选择要手动触发的诊断事件')
+    if (!chosenRuleId) throw new Error('请选择要使用的规则')
+    if (triggeringDiagnostics.has(diagnosticId)) throw new Error('该诊断事件正在触发中，请勿重复点击')
+    triggeringDiagnostics.add(diagnosticId)
+    let recentBackup: BufferedEvent[] | null = null
+    let recentKey = ''
+    let created = false
+    try {
+      if (deactivated) throw new Error('插件正在关闭，无法手动触发')
+      const entry = diagnostics.find(item => item.id === diagnosticId)
+      if (!entry) throw new Error('诊断事件已失效或已处理，请刷新后重试')
+      const payload = diagnosticPayloads.get(diagnosticId)
+      if (!payload) throw new Error('该事件的原始内容未保留或已过期，无法手动触发')
+      if (payload.profile !== config.profile) {
+        throw new Error('该事件的原始账号与当前账号不一致，请切回原账号后再手动触发')
+      }
+      const rule = config.rules.find(item => item.id === chosenRuleId)
+      if (!rule) throw new Error('所选规则不存在或已删除')
+      if (!rule.bot.trim()) throw new Error('所选规则未配置 Orca Bot，无法手动触发')
+      const event = normalizeEvent(payload.event)
+      if (!event) throw new Error('事件格式异常，无法手动触发')
+      if (event.simulated === true) throw new Error('模拟消息不能作为手动触发来源')
+      const safety = eventSafetyReason(event)
+      if (safety === 'ai-tag') throw new Error('AI 回复标记消息不会手动触发（防循环）')
+      if (safety === 'invalid') throw new Error('事件字段不完整，无法手动触发')
+      if (selfOpenId && event.sender_open_dingtalk_id === selfOpenId) {
+        throw new Error('自己发送的消息不会手动触发（防循环）')
+      }
+      if (typeof event.content !== 'string' || event.content.length > MAX_DIAGNOSTIC_CONTENT_CHARS) {
+        throw new Error(`消息内容超过 ${MAX_DIAGNOSTIC_CONTENT_CHARS} 字，无法手动触发`)
+      }
+      recentKey = aggregationKey(payload.profile, event)
+      for (const batch of activeBatches.values()) {
+        const inBatch = batch.messages.some(item => item.messageId === event.message_id) ||
+          batch.lookback.some(item => item.messageId === event.message_id)
+        if (inBatch) throw new Error('该消息仍在等待自动合并，请稍后再手动触发')
+      }
+      if (activeBatches.has(recentKey)) {
+        throw new Error('该会话正在合并上下文，请等待合并完成后再手动触发')
+      }
+      const consumedBySource = jobs.find(job =>
+        job.message !== event.message_id &&
+        Array.isArray(job.sourceMessageIds) && job.sourceMessageIds.includes(event.message_id))
+      if (consumedBySource) throw new Error('该消息已包含在其他任务中，不能重复手动触发')
+      const targetRule = rule.name.trim() ? rule : { ...rule, name: '未命名规则' }
+      const question = manualTriggerQuestion(targetRule, event)
+      if (!question) throw new Error('消息内容为空或过长，无法手动触发')
+      const mediaRefs = collectReplayMediaRefs(event)
+      const quoted = extractQuotedInfo(event)
+      recentBackup = claimRecentMessage(recentKey, event.message_id)
+      if (taskControl.signal.aborted) taskControl = new AbortController()
+      const outcome = await createJobRecord(targetRule, event, question, {
+        sourceMessageIds: [event.message_id],
+        mediaRefs,
+        quoted,
+        manualTrigger: true,
+        beforePost: () => {
+          removeDiagnosticById(diagnosticId)
+        }
+      })
+      if (!outcome.created) throw new Error(manualJobFailureText(outcome.reason))
+      created = true
+      return snapshot()
+    } catch (error) {
+      if (recentBackup && !created) restoreRecentMessages(recentKey, recentBackup)
+      throw error
+    } finally {
+      triggeringDiagnostics.delete(diagnosticId)
+    }
+  })
+
   orca.panels.handle('bridge.start', async () => {
     if (running || starting || activeTasks.size) throw new Error('监听或当前任务尚未结束')
     starting = true
@@ -2194,6 +2441,7 @@ export default async function activate(orca: OrcaWorkerApi) {
           job.manualInterjection = true
           job.reviewNote = '检测到该会话中有人工插话，已转为待审核，不会自动发送。'
         }
+        ensureManualReviewNote(job, config.rules.find(item => item.id === job.ruleId))
         notice = job.simulated
           ? '已从原会话读取到已有回复，未重新调用 Bot；请核对，不会发送到钉钉。'
           : '已从原会话读取到已有回复，未重新调用 Bot；请审核后发送。'
@@ -2275,6 +2523,7 @@ export default async function activate(orca: OrcaWorkerApi) {
           job.manualInterjection = true
           job.reviewNote = '检测到该会话中有人工插话，已转为待审核，不会自动发送。'
         }
+        ensureManualReviewNote(job, config.rules.find(item => item.id === job.ruleId))
         notice = job.simulated
           ? '已从 Orca 原会话同步到 Bot 回复；请核对，不会发送到钉钉。'
           : '已从 Orca 原会话同步到 Bot 回复，请审核后发送。'

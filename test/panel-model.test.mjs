@@ -4,7 +4,7 @@ import {
   reorderRules, ids, mergeOptions, accountRules, pruneLabels, parsePrefixes,
   normalizePrefixText, removePrefix, duplicateRule, validateTriggerRegex, validateRuleDraft,
   profileWarning, scopeCategory, switchScopeCategory, switchScopeTargetMode,
-  formatJobMeta, canResetJobSession
+  formatJobMeta, canResetJobSession, diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId
 } from '../panel/model.mjs'
 
 const rules = ['a', 'b', 'c', 'd'].map(id => ({ id, name: id, enabled: true, targets: [id], allowedSenders: '' }))
@@ -228,4 +228,23 @@ test('canResetJobSession only allows non-simulated mapped jobs on continuous rul
   assert.equal(canResetJobSession({ ...baseJob, sessionMapped: false }, ruleList), false)
   assert.equal(canResetJobSession({ ...baseJob, status: 'working' }, ruleList), false)
   assert.equal(canResetJobSession({ ...baseJob, hasSession: false }, ruleList), false)
+})
+
+test('diagnostic manual trigger labels explain bot, action and default rule', () => {
+  const auto = { id: 'auto', name: '自动规则', enabled: true, mode: 'auto', bot: 'BotA' }
+  const exec = { id: 'exec', name: '执行规则', enabled: false, mode: 'exec', bot: 'BotB' }
+  const review = { id: 'review', name: '', enabled: true, mode: 'review', bot: '' }
+  assert.equal(diagnosticRuleLabel(auto), '自动规则（自动→强制审核 · Bot: BotA）')
+  assert.equal(diagnosticRuleLabel(exec), '执行规则（仅执行 · Bot: BotB · 已停用）')
+  assert.equal(diagnosticRuleLabel(review), '未命名规则（审核 · 未设置 Bot）')
+  assert.match(diagnosticRuleActionHint(auto), /BotA/)
+  assert.match(diagnosticRuleActionHint(auto), /强制进入待审核/)
+  assert.match(diagnosticRuleActionHint(exec), /已停用/)
+  assert.match(diagnosticRuleActionHint(exec), /不回钉钉/)
+  assert.match(diagnosticRuleActionHint(review), /未设置 Orca Bot/)
+  assert.match(diagnosticRuleActionHint(null), /请选择/)
+  assert.equal(defaultDiagnosticRuleId({ suggestedRuleId: 'exec' }, [auto, exec]), 'exec')
+  assert.equal(defaultDiagnosticRuleId({ suggestedRuleId: 'gone' }, [exec, auto]), 'auto')
+  assert.equal(defaultDiagnosticRuleId({}, [exec]), 'exec')
+  assert.equal(defaultDiagnosticRuleId({}, []), '')
 })

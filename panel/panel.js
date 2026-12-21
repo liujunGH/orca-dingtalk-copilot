@@ -2,7 +2,8 @@ import {
   reorderRules, ids, mergeOptions, accountRules, pruneLabels, parsePrefixes,
   normalizePrefixText, removePrefix, duplicateRule, validateTriggerRegex, validateRuleDraft,
   profileWarning, readableName, formatShortTime, formatJobMeta, canResetJobSession,
-  scopeCategory, switchScopeCategory, switchScopeTargetMode
+  scopeCategory, switchScopeCategory, switchScopeTargetMode,
+  diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId
 } from './model.mjs'
 
 const api = window.orca.plugin
@@ -46,6 +47,7 @@ let history = [], historyMore = true, historyLoading = false, historyTotal = nul
 let stageTimer, timeoutText = null, settingTexts = {}, saveNotice = ''
 let lastDeleted = null, confirmIgnoreAll = false, editorStateUpdater = null
 let openDiagnostics = false
+let diagnosticTrigger = null, triggerNotice = null
 const profileDrafts = new Map(), answers = new Map()
 const clone = value => structuredClone(value)
 
@@ -1219,6 +1221,7 @@ function renderJobs() {
       el('div', { class: 'job-head' },
         el('strong', {}, job.ruleName),
         text(statusNames[job.status] || job.status, `badge${badgeClass}`),
+        job.manualTrigger ? text('手动触发', 'badge manual-badge') : null,
         job.simulated ? text('本地模拟', 'badge') : null,
         job.auto ? text('自动回复', 'badge mode-auto') : null,
         job.execOnly ? text('仅执行', 'badge mode-exec') : null,
@@ -1444,9 +1447,20 @@ function renderSettings() {
       el('p', { class: 'small muted' }, '清理已结束记录不会影响待确认、处理中和待审核任务，也不会清除会话映射。'),
       (() => {
         const node = disclosure(`诊断日志（最近被忽略/拦截 ${diagnostics.length} 条，仅内存保留）`, diagnosticList)
-        if (openDiagnostics) { node.open = true; openDiagnostics = false }
+        if (openDiagnostics || (diagnosticTrigger && diagnostics.some(entry => entry.id === diagnosticTrigger.id))) {
+          node.open = true
+          openDiagnostics = false
+        }
         return node
-      })()
+      })(),
+      triggerNotice
+        ? el('div', { class: 'notice diag-trigger-notice', role: 'status' },
+          text(triggerNotice.text, 'small'),
+          button('前往消息列表', () => switchTab('messages'), {
+            class: 'btn-sm link-btn',
+            title: triggerNotice.jobId ? '查看手动触发创建的任务' : '查看消息列表'
+          }))
+        : null
     ),
     options.issues?.length ? el('p', { class: 'notice' }, options.issues.join('；')) : null
   ]
@@ -1457,14 +1471,134 @@ function renderSettings() {
   }
 }
 
+function openDiagnosticTrigger(entry) {
+  if (!entry?.id || !entry.triggerable) return
+  const rules = state?.config?.rules || []
+  diagnosticTrigger = {
+    id: entry.id,
+    ruleId: defaultDiagnosticRuleId(entry, rules),
+    busy: false,
+    error: ''
+  }
+  triggerNotice = null
+  renderSettings()
+  requestAnimationFrame(() => {
+    document.querySelector(`[data-diag-rule="${CSS.escape(entry.id)}"]`)?.focus({ preventScroll: true })
+  })
+}
+
+function cancelDiagnosticTrigger() {
+  if (diagnosticTrigger?.busy) return
+  diagnosticTrigger = null
+  renderSettings()
+}
+
+function setDiagnosticRule(id, ruleId) {
+  if (!diagnosticTrigger || diagnosticTrigger.id !== id || diagnosticTrigger.busy) return
+  diagnosticTrigger = { ...diagnosticTrigger, ruleId, error: '' }
+  renderSettings()
+  requestAnimationFrame(() => {
+    document.querySelector(`[data-diag-rule="${CSS.escape(id)}"]`)?.focus({ preventScroll: true })
+  })
+}
+
+function diagnosticTriggerForm(entry, rules, trigger) {
+  const selectedRule = rules.find(rule => rule.id === trigger.ruleId)
+  const selectNode = el('select', {
+    'aria-label': '选择手动触发的规则',
+    'data-diag-rule': entry.id,
+    disabled: trigger.busy,
+    onchange: event => setDiagnosticRule(entry.id, event.currentTarget.value)
+  })
+  if (!rules.length) {
+    selectNode.append(el('option', { value: '' }, '尚未配置规则'))
+  } else {
+    for (const rule of rules) {
+      selectNode.append(el('option', { value: rule.id, selected: rule.id === trigger.ruleId }, diagnosticRuleLabel(rule)))
+    }
+  }
+  selectNode.value = trigger.ruleId || ''
+  const botMissing = !selectedRule || !String(selectedRule.bot || '').trim()
+  const confirm = button(trigger.busy ? '正在触发…' : '确认触发', () => { void submitDiagnosticTrigger(entry.id) }, {
+    class: 'primary btn-sm',
+    disabled: trigger.busy || !selectedRule || botMissing,
+    title: botMissing ? '请选择已配置 Bot 的规则' : '确认使用所选规则手动触发该消息'
+  })
+  return el('div', { class: 'diag-trigger-form', 'data-diag-form': entry.id },
+    el('label', { class: 'field diag-rule-field' }, el('span', {}, '选择触发规则'), selectNode),
+    el('p', { class: 'small muted diag-trigger-hint' }, diagnosticRuleActionHint(selectedRule)),
+    trigger.error ? el('p', { class: 'small danger-text diag-trigger-error', role: 'alert' }, trigger.error) : null,
+    el('div', { class: 'picker-actions' },
+      confirm,
+      button('取消', cancelDiagnosticTrigger, { class: 'btn-sm', disabled: trigger.busy })))
+}
+
 function diagnosticNodes(diagnostics) {
   if (!diagnostics.length) return el('p', { class: 'small muted' }, '暂无被忽略或拦截的事件。')
-  return el('div', { class: 'diag-list' }, ...diagnostics.map(entry => el('div', { class: 'diag-item' },
-    el('div', { class: 'diag-head' },
-      text(new Date(entry.at).toLocaleString(), 'small muted'),
-      text(entry.reason, 'badge status-warn')),
-    el('div', { class: 'small' }, `${entry.ruleName || '未匹配规则'} · ${entry.conversationName || entry.conversation || '未知会话'} · ${entry.senderName || entry.sender || '未知发送人'}`),
-    entry.preview ? el('div', { class: 'small muted diag-preview' }, entry.preview) : null)))
+  const rules = state?.config?.rules || []
+  return el('div', { class: 'diag-list' }, ...diagnostics.map(entry => {
+    const active = diagnosticTrigger && diagnosticTrigger.id === entry.id
+    const nodes = [
+      el('div', { class: 'diag-head' },
+        text(new Date(entry.at).toLocaleString(), 'small muted'),
+        el('div', { class: 'row diag-head-actions' },
+          text(entry.reason, 'badge status-warn'),
+          entry.triggerable && entry.id
+            ? button('手动触发', () => openDiagnosticTrigger(entry), {
+              class: 'btn-sm',
+              disabled: Boolean(diagnosticTrigger?.busy),
+              title: '选择规则后手动触发这条被忽略/拦截的消息'
+            })
+            : null)),
+      el('div', { class: 'small' }, `${entry.ruleName || '未匹配规则'} · ${entry.conversationName || entry.conversation || '未知会话'} · ${entry.senderName || entry.sender || '未知发送人'}`),
+      entry.preview ? el('div', { class: 'small muted diag-preview' }, entry.preview) : null
+    ]
+    if (active) nodes.push(diagnosticTriggerForm(entry, rules, diagnosticTrigger))
+    return el('div', { class: 'diag-item' }, ...nodes)
+  }))
+}
+
+async function submitDiagnosticTrigger(id) {
+  const trigger = diagnosticTrigger
+  if (!trigger || trigger.id !== id || trigger.busy) return
+  if (!trigger.ruleId) {
+    diagnosticTrigger = { ...trigger, error: '请选择要使用的规则。' }
+    renderSettings()
+    return
+  }
+  const rules = state?.config?.rules || []
+  const selectedRule = rules.find(rule => rule.id === trigger.ruleId)
+  if (!selectedRule) {
+    diagnosticTrigger = { ...trigger, error: '所选规则不存在或已删除，请重新选择。' }
+    renderSettings()
+    return
+  }
+  diagnosticTrigger = { ...trigger, busy: true, error: '' }
+  renderSettings()
+  try {
+    const snapshot = await api.request('bridge.triggerDiagnostic', { id, ruleId: trigger.ruleId })
+    const matchedRule = snapshot.config.rules.find(rule => rule.id === trigger.ruleId) || selectedRule
+    const outcome = matchedRule.mode === 'auto'
+      ? '自动规则已强制进入待审核，不会自动发送。'
+      : matchedRule.mode === 'exec'
+        ? '仅执行任务，不会发回钉钉。'
+        : '生成回复后需审核才会发送。'
+    const newJob = snapshot.jobs?.find(job => job.manualTrigger && job.ruleId === trigger.ruleId) || null
+    acceptSnapshot(snapshot)
+    diagnosticTrigger = null
+    triggerNotice = {
+      jobId: newJob?.id || '',
+      ruleId: trigger.ruleId,
+      text: `已手动触发规则「${matchedRule.name || '未命名规则'}」：${outcome}任务已加入消息列表。`
+    }
+    announce(triggerNotice.text)
+    void loadHistory(true).catch(() => {})
+    renderSettings()
+  } catch (failure) {
+    diagnosticTrigger = { ...trigger, busy: false, error: failure.message || String(failure) }
+    announce(`手动触发失败：${diagnosticTrigger.error}`)
+    renderSettings()
+  }
 }
 
 document.addEventListener('keydown', event => {

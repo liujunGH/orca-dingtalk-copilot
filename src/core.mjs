@@ -15,6 +15,10 @@ export const MAX_LISTENER_SCOPES = 20
 export const MAX_LABELS = 1000
 export const MAX_DISCOVERY_OPTIONS = 500
 export const MAX_PREFIXES = 20
+export const MAX_DIAGNOSTICS = 50
+export const MAX_DIAGNOSTIC_CONTENT_CHARS = MAX_MESSAGE_CHARS
+export const MAX_DIAGNOSTIC_PAYLOAD_BYTES = 128 * 1024
+export const MAX_DIAGNOSTIC_PAYLOADS_BYTES = 512 * 1024
 export const RULE_KINDS = ['group', 'all-group', 'direct', 'sender', 'all-direct', 'at-me']
 export const SESSION_MODES = ['continuous', 'topic', 'single']
 export const REPLY_MODES = ['review', 'auto', 'exec']
@@ -526,8 +530,15 @@ export function pickTopicSessions(pool, job, options = {}) {
 }
 
 export function diagnoseUnmatchedEvent(rules, event) {
-  const enabled = (Array.isArray(rules) ? rules : []).filter(rule => rule?.enabled)
-  if (!enabled.length) return { reason: REJECTION_REASON_LABELS.disabled }
+  const list = Array.isArray(rules) ? rules : []
+  const enabled = list.filter(rule => rule?.enabled)
+  if (!enabled.length) {
+    const closest = list.find(rule => rule?.id)
+    return {
+      reason: REJECTION_REASON_LABELS.disabled,
+      ...(closest?.id ? { ruleId: closest.id } : {})
+    }
+  }
   const results = enabled.map(rule => ({ rule, result: evaluateEvent(rule, event) }))
   const pick = reason => results.find(item => item.result?.reason === reason)
   for (const reason of ['whitelist', 'prefix', 'ai-tag', 'scope']) {
@@ -535,11 +546,21 @@ export function diagnoseUnmatchedEvent(rules, event) {
     if (hit) {
       const label = REJECTION_REASON_LABELS[reason]
       const name = hit.rule.name ? `（${hit.rule.name}）` : ''
-      return { reason: `${label}${name}`, ruleName: hit.rule.name }
+      return {
+        reason: `${label}${name}`,
+        ...(hit.rule.name ? { ruleName: hit.rule.name } : {}),
+        ...(hit.rule.id ? { ruleId: hit.rule.id } : {})
+      }
     }
   }
   const invalid = pick('invalid')
-  if (invalid) return { reason: REJECTION_REASON_LABELS.invalid, ruleName: invalid.rule.name }
+  if (invalid) {
+    return {
+      reason: REJECTION_REASON_LABELS.invalid,
+      ...(invalid.rule.name ? { ruleName: invalid.rule.name } : {}),
+      ...(invalid.rule.id ? { ruleId: invalid.rule.id } : {})
+    }
+  }
   return { reason: REJECTION_REASON_LABELS.type }
 }
 
@@ -812,6 +833,31 @@ export function evaluateEvent(rule, event) {
 
 export function acceptEvent(rule, event) {
   return evaluateEvent(rule, event).accepted
+}
+
+export function eventSafetyReason(input) {
+  const event = normalizeEvent(input)
+  if (!event) return 'invalid'
+  for (const field of ['message_id', 'conversation_id', 'sender_open_dingtalk_id', 'content']) {
+    if (typeof event[field] !== 'string' || !event[field].trim()) return 'invalid'
+  }
+  const aiFlag = event.messageAiSendFlag
+  if (aiFlag === true || ['dws', 'true', '1'].includes(String(aiFlag ?? '').toLowerCase()) ||
+      event.content.trimStart().startsWith(AI_REPLY_PREFIX)) {
+    return 'ai-tag'
+  }
+  return null
+}
+
+export function manualTriggerQuestion(rule, input) {
+  const event = normalizeEvent(input)
+  if (!event || typeof event.content !== 'string') return ''
+  const raw = event.content.trim()
+  if (!raw) return ''
+  const match = matchContent(rule, event.content)
+  const matched = match.matched && typeof match.question === 'string' ? match.question.trim() : ''
+  const question = matched || raw
+  return question.length <= MAX_MESSAGE_CHARS ? question : ''
 }
 
 export function buildSimulationEvent(rule, content) {

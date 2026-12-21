@@ -1,6 +1,6 @@
 {
   "name": "orca-dingtalk-copilot",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "private": true,
   "description": "DingTalk Personal Copilot for Orca",

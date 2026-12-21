@@ -1236,8 +1236,53 @@ details.disclosure > summary {
   flex-wrap: wrap;
 }
 
+.diag-head-actions {
+  gap: 6px;
+  align-items: center;
+}
+
+.diag-trigger-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg));
+}
+
+.diag-rule-field {
+  width: 100%;
+}
+
+.diag-rule-field select {
+  max-width: 100%;
+}
+
+.diag-trigger-hint,
+.diag-trigger-error {
+  margin: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.diag-trigger-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
 .diag-preview {
   overflow-wrap: anywhere;
+}
+
+.badge.manual-badge {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+  color: var(--accent);
 }
 
 .picker-actions {
