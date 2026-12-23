@@ -75,3 +75,8 @@ orca plugin dev request local.dingtalk-personal-copilot bridge.upsertRule --data
 # 删除规则（原子回收对应监听范围）
 orca plugin dev request local.dingtalk-personal-copilot bridge.removeRule --data '{"id": "rule_ops_push"}'
 ```
+
+## 4. 守护自愈：休眠唤醒重连 + 第 5 次失败后低频探活
+
+- 每 30 秒做一次轻量墙钟 tick；相邻 tick 间隔超过 90 秒判定为系统休眠唤醒（`isSleepWakeGap` 纯函数可单测）。仅当 `running === true` 且存在活跃监听范围时，逐个 scope 先优雅停止旧 `dws` 子进程、等待退出后再启动新子进程，避免同 scope 双进程并存；不中断正在进行的 Bot 任务，不修改配置 / jobs / seen，并提示“检测到系统休眠唤醒，已自动重连监听”。唤醒检测定时器 `unref` 且在 `deactivate` 时清理。
+- 监听进程退出仍按 `3s → 10s → 30s → 60s` 退避重连；第 5 次失败进入 `error` 状态并仅发送 1 次桌面告警。之后不再永久放弃，而是调度每 5 分钟（`300000ms`）一次的低频探活重试：继续失败保持 `error` 且不再重复告警；一旦重启收到 `ready`，清零失败计数并恢复快速退避与绿色状态栏。`stop` / `halt` / `deactivate` / `stopScope` / `clearReconnectState` 会清理全部重连与低频探活定时器。

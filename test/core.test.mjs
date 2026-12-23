@@ -15,7 +15,8 @@ import {
   extractQuotedInfo, extractIssueKeys, topicTextSimilarity, hasContinuationCue, pickTopicSessions,
   diagnoseUnmatchedEvent, TOPIC_SESSION_WINDOW_MS, REJECTION_REASON_LABELS,
   eventSafetyReason, manualTriggerQuestion, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_PAYLOAD_BYTES,
-  MAX_TARGET_CHAT_ID, normalizeTargetChatId, isIsoTimestamp, isRuleExpired, expireRulesInConfig
+  MAX_TARGET_CHAT_ID, normalizeTargetChatId, isIsoTimestamp, isRuleExpired, expireRulesInConfig,
+  LOW_FREQUENCY_RETRY_MS, SLEEP_WAKE_TICK_MS, SLEEP_WAKE_GAP_MS, isSleepWakeGap
 } from '../src/core.mjs'
 
 const rule = {
@@ -131,6 +132,15 @@ test('event evaluation reports why a message was ignored and reconnect backoff f
   assert.equal(reconnectDelayMs(4), 60000)
   assert.equal(reconnectDelayMs(5), 60000)
   assert.equal(reconnectDelayMs(0), 3000)
+  assert.equal(LOW_FREQUENCY_RETRY_MS, 300000)
+  assert.equal(SLEEP_WAKE_TICK_MS, 30000)
+  assert.equal(SLEEP_WAKE_GAP_MS, 90000)
+  assert.equal(isSleepWakeGap(0, 90000), false)
+  assert.equal(isSleepWakeGap(0, 90001), true)
+  assert.equal(isSleepWakeGap(0, 120000), true)
+  assert.equal(isSleepWakeGap(120000, 100000), false)
+  assert.equal(isSleepWakeGap(0, Number.NaN), false)
+  assert.equal(isSleepWakeGap(Number.POSITIVE_INFINITY, 1), false)
 })
 
 test('explicit group, all-group, sender, all-direct and at-me semantics work', () => {

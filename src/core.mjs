@@ -75,6 +75,9 @@ export const AUTO_COOLDOWN_MAX_SECONDS = 86400
 export const AUTO_DAILY_LIMIT_MAX = 10000
 export const RECONNECT_DELAYS_MS = [3000, 10000, 30000, 60000]
 export const MAX_RECONNECT_FAILURES = 5
+export const LOW_FREQUENCY_RETRY_MS = 300000
+export const SLEEP_WAKE_TICK_MS = 30000
+export const SLEEP_WAKE_GAP_MS = 90000
 export const AUTH_EXPIRY_WARNING_DAYS = 3
 
 export const REJECTION_REASON_LABELS = {
@@ -96,6 +99,11 @@ export const REJECTION_REASON_LABELS = {
 export function reconnectDelayMs(failures) {
   const index = Math.max(0, Math.min(RECONNECT_DELAYS_MS.length - 1, Number(failures || 1) - 1))
   return RECONNECT_DELAYS_MS[index]
+}
+
+export function isSleepWakeGap(previousAt, currentAt, gapMs = SLEEP_WAKE_GAP_MS) {
+  if (!Number.isFinite(previousAt) || !Number.isFinite(currentAt) || !Number.isFinite(gapMs)) return false
+  return currentAt - previousAt > gapMs
 }
 
 export function parsePrefixes(value) {

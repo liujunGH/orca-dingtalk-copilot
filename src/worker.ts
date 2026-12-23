@@ -59,7 +59,10 @@ import {
   eventSafetyReason,
   manualTriggerQuestion,
   isRuleExpired,
-  expireRulesInConfig
+  expireRulesInConfig,
+  LOW_FREQUENCY_RETRY_MS,
+  SLEEP_WAKE_TICK_MS,
+  isSleepWakeGap
 } from './core.mjs'
 import {
   STORAGE_LIMITS,
@@ -230,6 +233,9 @@ export default async function activate(orca: OrcaWorkerApi) {
   let saving: Promise<void> = Promise.resolve()
   let expiring: Promise<boolean> | null = null
   let expiryTimer: ReturnType<typeof setInterval> | null = null
+  let wakeTimer: ReturnType<typeof setInterval> | null = null
+  let lastWakeTickAt = 0
+  let wakeRebuilding = false
 
   const conversationLockKey = (job: Job) => `${job.profile}\0${job.conversation}`
 
@@ -733,11 +739,15 @@ export default async function activate(orca: OrcaWorkerApi) {
     return confirmed
   }
 
+  const cancelReconnectTimer = (scopeKey: string) => {
+    const timer = reconnectTimers.get(scopeKey)
+    if (timer) clearTimeout(timer)
+    reconnectTimers.delete(scopeKey)
+  }
+
   const clearReconnectState = (scopeKey?: string) => {
     if (scopeKey) {
-      const timer = reconnectTimers.get(scopeKey)
-      if (timer) clearTimeout(timer)
-      reconnectTimers.delete(scopeKey)
+      cancelReconnectTimer(scopeKey)
       reconnectFailures.delete(scopeKey)
       return
     }
@@ -1596,6 +1606,30 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   type ScopeGroup = { key: string; listenKind: string; target: string; rule: Rule; ruleIds: string[] }
 
+  const findScopeGroup = (scopeKey: string) =>
+    (groupRulesByScope(config.rules) as ScopeGroup[]).find(group => group.key === scopeKey)
+
+  const scheduleLowFrequencyRetry = (scopeKey: string) => {
+    if (!running || deactivated) return
+    cancelReconnectTimer(scopeKey)
+    const timer = setTimeout(() => {
+      reconnectTimers.delete(scopeKey)
+      if (!running || deactivated) return
+      const freshGroup = findScopeGroup(scopeKey)
+      if (!freshGroup) {
+        scopeRuleIds.delete(scopeKey)
+        scopeStatuses.delete(scopeKey)
+        reconnectFailures.delete(scopeKey)
+        refreshListenerStatuses()
+        post()
+        return
+      }
+      if (!spawnListenerScope(freshGroup)) scheduleScopeReconnect(scopeKey, '低频探活启动失败')
+    }, LOW_FREQUENCY_RETRY_MS)
+    ;(timer as any).unref?.()
+    reconnectTimers.set(scopeKey, timer)
+  }
+
   const scheduleScopeReconnect = (scopeKey: string, reason: string) => {
     if (!running) return
     const failures = (reconnectFailures.get(scopeKey) ?? 0) + 1
@@ -1603,13 +1637,15 @@ export default async function activate(orca: OrcaWorkerApi) {
     if (failures >= MAX_RECONNECT_FAILURES) {
       scopeStatuses.set(scopeKey, 'error')
       refreshListenerStatuses()
-      const exhausted = `${reason}；连续失败 ${MAX_RECONNECT_FAILURES} 次，已停止重试该监听范围。请检查 dws 登录状态和权限。`
-      notice = exhausted
-      notifyAlert('钉钉个人副驾驶监听异常', exhausted)
-      const alive = children.size > 0 ||
-        [...scopeStatuses.values()].some(status => ['ready', 'connecting', 'reconnecting'].includes(status))
-      if (!alive) void halt(`${exhausted} 未完成任务已标为待确认。`, { preserveErrors: true })
-      else post()
+      if (failures === MAX_RECONNECT_FAILURES) {
+        const exhausted = `${reason}；连续失败 ${MAX_RECONNECT_FAILURES} 次，已进入低频探活重试（每 ${Math.round(LOW_FREQUENCY_RETRY_MS / 60000)} 分钟）。请检查 dws 登录状态和权限。`
+        notice = exhausted
+        notifyAlert('钉钉个人副驾驶监听异常', exhausted)
+      } else {
+        notice = `${reason}；低频探活仍未恢复（累计失败 ${failures} 次），将在 ${Math.round(LOW_FREQUENCY_RETRY_MS / 60000)} 分钟后重试。`
+      }
+      post()
+      scheduleLowFrequencyRetry(scopeKey)
       return
     }
     const delayMs = reconnectDelayMs(failures)
@@ -1620,8 +1656,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     const timer = setTimeout(() => {
       reconnectTimers.delete(scopeKey)
       if (!running || deactivated) return
-      const freshGroup = (groupRulesByScope(config.rules) as ScopeGroup[])
-        .find(group => group.key === scopeKey)
+      const freshGroup = findScopeGroup(scopeKey)
       if (!freshGroup) {
         scopeRuleIds.delete(scopeKey)
         scopeStatuses.delete(scopeKey)
@@ -1701,6 +1736,74 @@ export default async function activate(orca: OrcaWorkerApi) {
       handleScopeExit(group.key, `监听范围已退出${typeof code === 'number' ? `（退出码 ${code}）` : ''}`)
     })
     return true
+  }
+
+  const stopScopeChildForWake = (scopeKey: string, timeoutMs = 2000) => {
+    const entry = children.get(scopeKey)
+    if (!entry) return Promise.resolve()
+    children.delete(scopeKey)
+    const child = entry.child
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+    return new Promise<void>(resolve => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve()
+      }
+      timer = setTimeout(() => {
+        try { child.kill('SIGKILL') } catch {}
+        finish()
+      }, timeoutMs)
+      ;(timer as any).unref?.()
+      child.once('close', finish)
+      try { child.kill('SIGTERM') } catch { finish() }
+    })
+  }
+
+  async function rebuildListenersAfterWake() {
+    if (wakeRebuilding || deactivated || !running || scopeRuleIds.size === 0) return
+    wakeRebuilding = true
+    const wakeNotice = '检测到系统休眠唤醒，已自动重连监听'
+    notice = wakeNotice
+    post()
+    try {
+      const groups = new Map((groupRulesByScope(config.rules) as ScopeGroup[]).map(group => [group.key, group]))
+      for (const scopeKey of [...scopeRuleIds.keys()]) {
+        if (deactivated || !running) return
+        cancelReconnectTimer(scopeKey)
+        const group = groups.get(scopeKey)
+        if (!group) {
+          scopeRuleIds.delete(scopeKey)
+          scopeStatuses.delete(scopeKey)
+          reconnectFailures.delete(scopeKey)
+          refreshListenerStatuses()
+          continue
+        }
+        if (children.has(scopeKey)) await stopScopeChildForWake(scopeKey)
+        if (deactivated || !running || !scopeRuleIds.has(scopeKey)) return
+        if (children.has(scopeKey)) continue
+        const freshGroup = findScopeGroup(scopeKey)
+        if (!freshGroup) {
+          scopeRuleIds.delete(scopeKey)
+          scopeStatuses.delete(scopeKey)
+          reconnectFailures.delete(scopeKey)
+          refreshListenerStatuses()
+          continue
+        }
+        if (!spawnListenerScope(freshGroup)) {
+          scheduleScopeReconnect(scopeKey, '休眠唤醒后重建监听失败')
+        }
+      }
+      if (!deactivated && running) {
+        notice = wakeNotice
+        post()
+      }
+    } finally {
+      wakeRebuilding = false
+    }
   }
 
   async function launchListeners() {
@@ -1847,6 +1950,10 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   shutdown = async () => {
     deactivated = true
+    if (wakeTimer) {
+      clearInterval(wakeTimer)
+      wakeTimer = null
+    }
     if (expiryTimer) {
       clearInterval(expiryTimer)
       expiryTimer = null
@@ -2827,6 +2934,17 @@ export default async function activate(orca: OrcaWorkerApi) {
     void expireRules().catch(() => {})
   }, 60 * 1000)
   ;(expiryTimer as any).unref?.()
+  lastWakeTickAt = Date.now()
+  wakeTimer = setInterval(() => {
+    if (deactivated) return
+    const now = Date.now()
+    const previous = lastWakeTickAt
+    lastWakeTickAt = now
+    if (!isSleepWakeGap(previous, now)) return
+    if (!running || scopeRuleIds.size === 0) return
+    void rebuildListenersAfterWake().catch(() => {})
+  }, SLEEP_WAKE_TICK_MS)
+  ;(wakeTimer as any).unref?.()
   if (config.autoStart && config.profile && config.rules.some(rule => rule.enabled)) {
     queueMicrotask(() => {
       if (deactivated || running || starting) return
