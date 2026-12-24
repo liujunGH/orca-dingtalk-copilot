@@ -1535,8 +1535,11 @@ function extractCliError(envelope) {
 function runJson(binary, args, input = '', signal, options = {}) {
   return new Promise((resolve, reject) => {
     const timeoutMs = Number.isInteger(options?.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 65000
-    const child = spawn(resolveExecutable(binary), args, {
-      shell: false,
+    const resolvedBinary = resolveExecutable(binary)
+    const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolvedBinary)
+    const child = spawn(resolvedBinary, args, {
+      shell: useShell,
+      windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       signal,
       ...(options?.cwd ? { cwd: options.cwd } : {})

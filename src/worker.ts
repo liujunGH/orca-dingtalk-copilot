@@ -1686,8 +1686,11 @@ export default async function activate(orca: OrcaWorkerApi) {
     refreshListenerStatuses()
     let child: ChildProcess
     try {
-      child = spawn(resolveExecutable(config.dwsPath), listenerArgs(config, group), {
-        shell: false,
+      const resolvedDws = resolveExecutable(config.dwsPath)
+      const windowsShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolvedDws)
+      child = spawn(resolvedDws, listenerArgs(config, group), {
+        shell: windowsShell,
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe']
       })
     } catch {
