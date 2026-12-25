@@ -1099,6 +1099,11 @@ details.disclosure > summary {
   background: color-mix(in srgb, var(--accent) 6%, var(--bg));
 }
 
+.msg-skip {
+  border-left: 3px solid color-mix(in srgb, var(--warning) 65%, transparent);
+  background: color-mix(in srgb, var(--warning) 6%, var(--bg));
+}
+
 .msg-draft {
   gap: 6px;
 }
@@ -1157,6 +1162,43 @@ details.disclosure > summary {
   color: var(--danger);
   font-size: 11.5px;
   margin-bottom: 2px;
+}
+
+.internal-notes {
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  padding: 6px 9px;
+  background: color-mix(in srgb, var(--fg) 2%, var(--bg));
+  font-size: 12px;
+}
+
+.internal-notes summary {
+  cursor: pointer;
+  color: var(--muted);
+  user-select: none;
+}
+
+.internal-notes-body {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg);
+}
+
+.fix-panel {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fix-panel textarea {
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .link-btn {

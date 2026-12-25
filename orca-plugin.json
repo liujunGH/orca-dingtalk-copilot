@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "dingtalk-personal-copilot",
   "name": "钉钉个人副驾驶",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "DingTalk Personal Copilot for Orca: route selected DingTalk personal IM messages to local Orca Bots and send reviewed or auto replies as yourself.",
   "license": "MIT",
   "author": {
