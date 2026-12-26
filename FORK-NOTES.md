@@ -1,11 +1,13 @@
 # 定制版说明（Fork）
 
-本仓库是上游 [`wds980312/orca-dingtalk-copilot`](https://github.com/wds980312/orca-dingtalk-copilot) 的独立定制版，当前分支 `custom/direct-copilot`，插件身份：
+本仓库是上游 [`wds980312/orca-dingtalk-copilot`](https://github.com/wds980312/orca-dingtalk-copilot) 的独立定制版，开发分支 `custom/direct-copilot`（`main` 同步指向当前发行版源码），插件身份：
 
 - `orca-plugin.json` `id`：`dingtalk-copilot-direct`
 - 本机 dev 加载后的插件键：`local.dingtalk-copilot-direct`
-- 版本：`0.2.0-custom.4`
+- 发行版本：`0.2.1`（tag `v0.2.1`，GitHub Release：<https://github.com/liujunGH/orca-dingtalk-copilot/releases/tag/v0.2.1>）
 - 仓库：<https://github.com/liujunGH/orca-dingtalk-copilot>
+
+发行安装：`orca plugin install liujunGH/orca-dingtalk-copilot@v0.2.1`（或 Release URL）。暂不注册社区目录。若需配合 `watch.py` 命令行（走 `orca plugin dev request` 且默认插件键 `local.dingtalk-copilot-direct`），请使用 `orca plugin dev load` 开发目录加载。
 
 基线为上游 v0.1.8（commit `bc499f7e8a39a6b561372595c0b6a67b9bf38d0e`），并保留原 PR 分支 `feat/direct-chat-and-atomic-rules` 上的全部定制能力。上游 PR #2 原样保留，不催促、不强推、不更新。
 

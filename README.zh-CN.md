@@ -1,6 +1,6 @@
 # 钉钉个人副驾驶（直达定制版）
 
-> **定制版说明（Fork）**：本仓库是 [wds980312/orca-dingtalk-copilot](https://github.com/wds980312/orca-dingtalk-copilot) 的独立定制版（插件 ID `dingtalk-copilot-direct`，本机 dev 加载后为 `local.dingtalk-copilot-direct`，版本 `0.2.0-custom.4`），基于上游 v0.1.8（`bc499f7e`）合并定制，保留上游 LICENSE 与作者署名。
+> **定制版说明（Fork）**：本仓库是 [wds980312/orca-dingtalk-copilot](https://github.com/wds980312/orca-dingtalk-copilot) 的独立定制版（插件 ID `dingtalk-copilot-direct`，本机 dev 加载后为 `local.dingtalk-copilot-direct`，版本 `0.2.1`），基于上游 v0.1.8（`bc499f7e`）合并定制，保留上游 LICENSE 与作者署名。
 >
 > - **我们的使用场景**：规则命中后以 `exec` 模式直达指定 Orca Bot 会话（`targetChatId`），由 Bot 自主处理并回复或分诊，不走人工逐条审核面板；提供原子规则管理（`bridge.listRules` / `bridge.upsertRule` / `bridge.removeRule`）与 `expiresAt` 到期自动停用；支持休眠唤醒重连、断线退避与低频探活自愈；兼容 Windows 子进程隐藏窗口与批处理调用。
 > - **本次合入的上游能力（v0.1.7 / v0.1.8）**：`excludeWords` 排除词过滤、`[[NO_REPLY]]` / `[[REPLY]]` 协议与内部标记防泄漏、双段回复、Bug 修复交接流（`bridge.handoffFix` 等）、回复后同步（post-reply sync）、纠正回复（correction reply）、自定义 `aiReplyPrefix`、`analyzeTranscript` 跨请求读取边界防护。
@@ -69,10 +69,23 @@
 
 需要 Orca >= 1.4.311、本地 Bot、已登录的官方 `dws`。开发核对命令版本为 DWS v1.0.69，不依赖 Orca beta 渠道。首版面向 macOS/Linux；Windows 未验证。
 
+**发行版安装（Git tag / GitHub Release，未注册社区目录）**：
+
+```sh
+# 指定版本 tag 安装（正式安装插件 ID 为 dingtalk-copilot-direct）
+orca plugin install liujunGH/orca-dingtalk-copilot@v0.2.1
+# 或直接用 Release 页面链接
+# orca plugin install https://github.com/liujunGH/orca-dingtalk-copilot/releases/tag/v0.2.1
+```
+
+首次安装 `trusted-worker` 代码插件会提示权限并要求带 `--approve <fingerprint>` 重跑。也可克隆仓库后在本目录执行开发加载：
+
 ```sh
 orca plugin validate .
 orca plugin dev load .
 ```
+
+说明：正式安装与 dev 加载都可在面板正常配置规则；配套 `dingtalk-watch` 命令行脚本 `watch.py` 依赖 Orca 的 dev 插件通道（`plugin dev request` 且默认插件键 `local.dingtalk-copilot-direct`），需要使用 `watch.py` 挂/管规则的 Bot 请用 `orca plugin dev load` 方式加载。
 
 按输出核对权限并批准指纹；也可从设置 → 插件 → Development folders 添加本目录。
 

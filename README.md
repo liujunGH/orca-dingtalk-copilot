@@ -2,7 +2,7 @@
 
 [简体中文说明](README.zh-CN.md)
 
-> **Custom fork notice**: This repository is an independent custom fork of [wds980312/orca-dingtalk-copilot](https://github.com/wds980312/orca-dingtalk-copilot) (plugin ID `dingtalk-copilot-direct`, local dev plugin key `local.dingtalk-copilot-direct`, version `0.2.0-custom.4`), merged on top of upstream v0.1.8 (`bc499f7e`) and retaining the upstream LICENSE and author attribution.
+> **Custom fork notice**: This repository is an independent custom fork of [wds980312/orca-dingtalk-copilot](https://github.com/wds980312/orca-dingtalk-copilot) (plugin ID `dingtalk-copilot-direct`, local dev plugin key `local.dingtalk-copilot-direct`, version `0.2.1`), merged on top of upstream v0.1.8 (`bc499f7e`) and retaining the upstream LICENSE and author attribution.
 >
 > - **What we use it for**: rules in `exec` mode deliver matched events directly into a chosen Orca Bot chat (`targetChatId`) for autonomous handling/triage without the manual per-message review queue; atomic rule management (`bridge.listRules` / `bridge.upsertRule` / `bridge.removeRule`) with `expiresAt` auto-expiry; sleep/wake reconnection, backoff reconnect and low-frequency probe self-healing; Windows hidden-window child processes and batch-file compatibility.
 > - **Merged upstream capabilities (v0.1.7 / v0.1.8)**: `excludeWords` filtering, `[[NO_REPLY]]` / `[[REPLY]]` protocol and internal-marker leak guards, dual-section replies, bug-fix handoff workflow (`bridge.handoffFix` etc.), post-reply sync, correction replies, custom `aiReplyPrefix`, and `analyzeTranscript` cross-request boundary protection.
@@ -65,6 +65,19 @@ Key behavior:
 ## Install
 
 Requires Orca >= 1.4.311, an authenticated official `dws` and a local Bot. macOS/Linux are the initial targets; Windows is unverified. CLI contracts were checked against DWS v1.0.69.
+
+Release install from Git tag or GitHub Release (not listed in the community catalog):
+
+```sh
+# Pinned release tag; installed plugin ID is dingtalk-copilot-direct
+orca plugin install liujunGH/orca-dingtalk-copilot@v0.2.1
+# Or via the GitHub Release URL
+# orca plugin install https://github.com/liujunGH/orca-dingtalk-copilot/releases/tag/v0.2.1
+```
+
+Code plugins (`trusted-worker`) ask for permission approval (`--approve <fingerprint>`). To pair with the `dingtalk-watch` CLI (`watch.py`), which calls the Orca dev-plugin bridge (`plugin dev request`, plugin key `local.dingtalk-copilot-direct`), clone this repo and load it with `orca plugin dev load .` instead.
+
+Source/development loading:
 
 ```sh
 orca plugin validate .

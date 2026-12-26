@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "dingtalk-copilot-direct",
   "name": "钉钉个人副驾驶（直达定制版）",
-  "version": "0.2.0-custom.4",
+  "version": "0.2.1",
   "description": "DingTalk Personal Copilot for Orca（直达定制版 Fork，基于 wds980312 上游 v0.1.8）：将选中的钉钉个人 IM 消息直接投递到指定 Orca Bot 会话并支持原子规则管理、到期自动停用与长稳监听自愈。",
   "license": "MIT",
   "author": {
