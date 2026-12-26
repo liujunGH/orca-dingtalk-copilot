@@ -1,6 +1,13 @@
-# DingTalk Personal Copilot for Orca
+# DingTalk Personal Copilot for Orca (Direct Custom Fork)
 
 [简体中文说明](README.zh-CN.md)
+
+> **Custom fork notice**: This repository is an independent custom fork of [wds980312/orca-dingtalk-copilot](https://github.com/wds980312/orca-dingtalk-copilot) (plugin ID `dingtalk-copilot-direct`, local dev plugin key `local.dingtalk-copilot-direct`, version `0.2.0-custom.1`), merged on top of upstream v0.1.8 (`bc499f7e`) and retaining the upstream LICENSE and author attribution.
+>
+> - **What we use it for**: rules in `exec` mode deliver matched events directly into a chosen Orca Bot chat (`targetChatId`) for autonomous handling/triage without the manual per-message review queue; atomic rule management (`bridge.listRules` / `bridge.upsertRule` / `bridge.removeRule`) with `expiresAt` auto-expiry; sleep/wake reconnection, backoff reconnect and low-frequency probe self-healing; Windows hidden-window child processes and batch-file compatibility.
+> - **Merged upstream capabilities (v0.1.7 / v0.1.8)**: `excludeWords` filtering, `[[NO_REPLY]]` / `[[REPLY]]` protocol and internal-marker leak guards, dual-section replies, bug-fix handoff workflow (`bridge.handoffFix` etc.), post-reply sync, correction replies, custom `aiReplyPrefix`, and `analyzeTranscript` cross-request boundary protection.
+> - **Difference from upstream roadmap**: upstream focuses on the manual review panel plus bug-fix handoff workflow; this fork focuses on direct-to-Bot-chat autonomy plus long-running listener self-healing. Both can coexist under distinct plugin IDs.
+> - **Distribution and maintenance**: distributed as an independent custom build and not registered in the Orca community plugin catalog. Upstream PR #2 (`feat/direct-chat-and-atomic-rules`, head `4ba6839`) is left untouched, without pressure to merge and without force-pushing it. Upstream copyright belongs to wds980312 and contributors under MIT; fork changes are also released under MIT. See [FORK-NOTES.md](FORK-NOTES.md).
 
 A free, unofficial Orca plugin (钉钉个人副驾驶) that routes selected DingTalk personal IM events to local Orca Bots and sends reviewed AI quote replies through the owner's personal account.
 

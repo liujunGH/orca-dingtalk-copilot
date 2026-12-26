@@ -1,52 +1,70 @@
-# Fork 说明（相对上游 wds980312/orca-dingtalk-copilot）
+# 定制版说明（Fork）
 
-本 Fork 分支：`feat/direct-chat-and-atomic-rules`，在完全兼容上游配置与行为的前提下增加 3 处增强。
+本仓库是上游 [`wds980312/orca-dingtalk-copilot`](https://github.com/wds980312/orca-dingtalk-copilot) 的独立定制版，当前分支 `custom/direct-copilot`，插件身份：
 
-## 1. 规则可选字段 `targetChatId`（直达指定 Orca Chat）
+- `orca-plugin.json` `id`：`dingtalk-copilot-direct`
+- 本机 dev 加载后的插件键：`local.dingtalk-copilot-direct`
+- 版本：`0.2.0-custom.1`
+- 仓库：<https://github.com/liujunGH/orca-dingtalk-copilot>
 
-- 规则新增 `targetChatId?: string`（默认 `''`），仅 `mode === 'exec'` 时允许非空，否则校验报错：“仅执行（exec）模式才支持指定目标会话 ID”。
-- 支持直接填写纯 chat ID，或带 `chat:` / `orca_session_id:` 前缀，校验时会自动去掉前缀并限制长度 ≤ 128、不含空白与控制字符。
-- `exec` 规则命中且 `targetChatId` 非空时，直接以 `--chat <targetChatId>` 投递给 Bot：不新建会话、不重命名、不写 `sessions` / `sessionPools`；消息聚合、截图下载、去重、`replyPrompt` 等能力保持不变，提示词会注明“来自钉钉个人副驾驶规则 `<规则名>` 的实时事件推送”。
+基线为上游 v0.1.8（commit `bc499f7e8a39a6b561372595c0b6a67b9bf38d0e`），并保留原 PR 分支 `feat/direct-chat-and-atomic-rules` 上的全部定制能力。上游 PR #2 原样保留，不催促、不强推、不更新。
 
-## 2. `exec` + `targetChatId` 直推即收（Fire-and-Forget）
+## 1. 我们的使用场景
 
-- 仅在 `rule.mode === 'exec'` 且 `targetChatId` 非空、非本地模拟（`simulated`）时生效：
-  - `orchestration send` 成功拿到回执 `requestId` 后不再轮询 `agent read` 等待 600 秒；
-  - 任务直接标为 `executed`，`sessionChat = targetChatId`，`answer = '已直达投递至指定会话'`，立即持久化并释放 `activeBots` / `activeConversations` 锁。
-- 本地模拟仍走既有逻辑（停在待审核，不发钉钉）；未配置 `targetChatId` 的原 `exec` / `review` / `auto` 行为保持不变。
+- **规则命中后直达指定 Orca Bot 会话（Chat）自治**：`exec` 模式规则配置 `targetChatId` 后，命中消息通过 `orchestration send --chat <targetChatId>` 直接投递进指定 Bot 会话，由 Bot 自主处理、回复或分诊；投递成功即结束任务（fire-and-forget），不轮询等待 Bot 输出、不建新会话、不重命名、不写 `sessions` / `sessionPools`，不走人工逐条审核面板。提示词明确“不要回发插件或调用 `orchestration reply`，不要操作钉钉”。
+- **原子规则管理与到期自动停用**：新增 `bridge.listRules`、`bridge.upsertRule`、`bridge.removeRule` 三个原子接口，支持按规则 ID 局部合并更新、`labels` 浅合并、按范围增量热生效（不重启其他监听、不打断进行中的 Bot 任务）；规则支持 `expiresAt`（严格 ISO-8601），到期后在加载/启动、每 60 秒巡检与事件匹配前自动置为 `enabled: false`，并增量回收监听范围。
+- **长稳监听自愈**：监听进程退出按 `3s → 10s → 30s → 60s` 退避重连；第 5 次失败后进入每 5 分钟低频探活重试（仅首次桌面告警，恢复 `ready` 后清零计数并回到快速退避）；每 30 秒轻量墙钟 tick 检测系统休眠唤醒（相邻 tick 间隔 > 90 秒），仅当正在监听且存在活跃范围时逐个范围先优雅停止旧 `dws` 子进程再启动新进程，不中断 Bot 任务。
+- **Windows 兼容**：`spawn` 统一设置 `windowsHide: true`；在 Windows 上对 `.cmd` / `.bat` 可执行文件自动启用 `shell: true`，其余场景维持 `shell: false`。
 
-## 3. 原子规则管理接口 + 可选 `expiresAt`
+## 2. 合入的上游 v0.1.7 / v0.1.8 能力
 
-- 规则新增 `expiresAt?: string`（默认 `''`，非空时为合法 ISO-8601 时间戳）。启用规则到期后会在加载/启动、每 60 秒巡检以及收到事件匹配前自动置为 `enabled: false`，通过增量热更新停止不再使用的监听范围，不触发任务、不残留监听；`deactivate` 时清理巡检定时器。
-- 复用 `bridge.save` 的按范围增量热更新逻辑抽成内部 `applyConfigHot`：新增范围启动新监听、移除范围停止旧监听，其他监听与任务不重启。
-- 新增 3 个 `orca.panels.handle`：
-  - `bridge.listRules`：返回 `{ running, profile, rules: [...] }`，每条含 `id/name/enabled/kind/targets/bot/targetChatId/mode/sessionMode/matchMode/prefix/allowedSenders/expiresAt/listenerStatus`。
-  - `bridge.upsertRule`：入参 `{ rule, labels?, autoStart? }`，按 `rule.id` 原子新增或局部更新（与现有规则浅合并、`labels` 浅合并），校验后持久化并热生效；当前未监听且 `autoStart !== false` 且规则启用时自动启动监听；返回 `{ ok, action, rule, running, listeners, notice }`。
-  - `bridge.removeRule`：入参 `{ id }`，原子删除并增量回收监听范围（无启用规则时停止监听）；返回 `{ ok, removed, remainingCount, running, listeners }`。
-- 面板 `panel/model.mjs` 与 `panel/panel.js` 会完整保留并透传 `targetChatId`、`expiresAt`；规则编辑器“高级：会话与回复要求”中可查看及编辑这两个可选字段（目标会话 ID 仅在 `exec` 模式下可编辑）。
+合并 `upstream/main`（v0.1.8，`bc499f7e`）后同时保留：
 
-## 本地开发启用方式
+- `excludeWords` 排除词过滤（工具类通知短语整条过滤，混合内容仍正常触发）。
+- `[[NO_REPLY]]` / `[[REPLY]]` / `[[FIX_REPLY]]` 协议与内部标记防泄漏；双段回复（对外回复 + 内部排查记录）。
+- Bug 修复交接工作流（`bridge.handoffFix`、`bridge.syncFix`、`bridge.sendFixReply`、`bridge.cancelFix`、`bridge.dismissFix` 等）与修复轮询。
+- 回复后同步（post-reply sync）、纠正回复（`bridge.sendCorrectionReply`、`correctionStatus` 等字段）。
+- 自定义 `aiReplyPrefix`（默认 `【AI助手回复，非本人】`，可配置、校验与防回流识别）。
+- `analyzeTranscript` 跨请求读取边界防护（共享话题会话中只读取当前请求之后的回复，避免串台）与尾段落回退。
 
-> 注意：`orca plugin dev load` 会用同 key 的开发插件覆盖已安装插件（`local.dingtalk-personal-copilot`）。若当前有正在运行的已安装插件监听，请先确认可以中断后再执行；不要在有生产监听任务时随意加载/卸载。
+定制实现的 `targetChatId` 直推路径在调用 Bot 成功后直接以 `executed` 收尾，早于上游的回复解析与纠错逻辑；普通 `review` / `auto` / 非直推 `exec` 路径完整承接上游 v0.1.7 / v0.1.8 行为。
+
+## 3. 与上游路线的差异
+
+- 上游主线：人工审核面板 + 自动/审核回复 + Bug 修复交接工作流，面向“人审后发送”和“测试反馈到修复交付”的协作流。
+- 本定制版主线：规则直达 Bot 会话自治（`exec` + `targetChatId`）+ 原子规则管理/到期回收 + 长期稳定监听自愈 + Windows 兼容，面向“0-token 实时事件触发、Bot 自主分诊、事完即删”的监听中枢场景。
+- 两者可同时安装（插件 ID 与面板 ID 不同：`local.dingtalk-copilot-direct` 与 `local.dingtalk-personal-copilot`），但定位不同；本机迁移时只启用新插件，避免同账号同范围双监听重复消费消息。
+
+## 4. 分发与维护约定
+
+- 本仓库作为独立定制版分发，暂不注册 Orca 社区插件目录。
+- 上游 PR #2（`wds980312/orca-dingtalk-copilot` 的 `feat/direct-chat-and-atomic-rules`，head `4ba6839`）原样保留，不催促、不强推、不改写 PR 分支；本定制工作仅在 `custom/direct-copilot` 分支进行，只推送到 `origin`。
+- 许可证：上游 LICENSE 与版权头保留（MIT）；上游作者与版权归 `wds980312` 及贡献者所有，本 Fork 的定制改动同样以 MIT 发布，并在 `orca-plugin.json` 与 README 中注明上游署名及 Fork 定制。
+- 本机从旧插件 `local.dingtalk-personal-copilot` 切换时，先导出旧 `storage.json`（含 `config` 规则与设置）到仓库外备份目录，卸载旧 dev 插件后再加载新插件并恢复配置，确保任何时刻只有一个插件在监听。
+
+## 5. 本机开发与原子调用
 
 ```bash
-# 首次加载（按提示完成审批指纹；若返回 approval_required，按其提示复制 fingerprint）
+# 校验与测试
+npm test
+orca plugin test .
+orca plugin validate .
+
+# 首次加载（按提示完成审批指纹）
 orca plugin dev load . --approve <fingerprint>
 
-# 仅检查是否已加载（不会修改运行中插件）
-orca plugin validate . --json
+# 卸载旧插件（避免双跑）
+orca plugin dev unload /Users/liujun/mydevelop/orca-dingtalk-copilot
 ```
 
-## 原子调用示例（`orca plugin dev request`）
-
-以下命令需先用 `orca plugin dev load` 将该目录加载并审批为开发插件。
+以下命令需先用 `orca plugin dev load` 将目录加载并审批为开发插件。旧版本地存储不会自动映射到新插件 ID，迁移时从旧 `storage.json` 的 `config` 键读出后写入新插件配置（`orca plugin dev request local.dingtalk-copilot-direct bridge.save --data '<完整 Config JSON>'`），再核对 `bridge.listRules` 与 `bridge.state`。
 
 ```bash
 # 查看规则列表
-orca plugin dev request local.dingtalk-personal-copilot bridge.listRules
+orca plugin dev request local.dingtalk-copilot-direct bridge.listRules
 
 # 新增规则（exec 模式直达指定会话；支持 chat: / orca_session_id: 前缀，服务端会规范化）
-orca plugin dev request local.dingtalk-personal-copilot bridge.upsertRule --data '{
+orca plugin dev request local.dingtalk-copilot-direct bridge.upsertRule --data '{
   "rule": {
     "id": "rule_ops_push",
     "name": "告警直达会话",
@@ -68,15 +86,19 @@ orca plugin dev request local.dingtalk-personal-copilot bridge.upsertRule --data
 }'
 
 # 局部更新已有规则（只需传要改的字段；可单独更新到期时间）
-orca plugin dev request local.dingtalk-personal-copilot bridge.upsertRule --data '{
+orca plugin dev request local.dingtalk-copilot-direct bridge.upsertRule --data '{
   "rule": { "id": "rule_ops_push", "expiresAt": "2026-12-31T23:59:59+08:00" }
 }'
 
 # 删除规则（原子回收对应监听范围）
-orca plugin dev request local.dingtalk-personal-copilot bridge.removeRule --data '{"id": "rule_ops_push"}'
+orca plugin dev request local.dingtalk-copilot-direct bridge.removeRule --data '{"id": "rule_ops_push"}'
 ```
 
-## 4. 守护自愈：休眠唤醒重连 + 第 5 次失败后低频探活
+## 6. 关键字段与接口速查
 
-- 每 30 秒做一次轻量墙钟 tick；相邻 tick 间隔超过 90 秒判定为系统休眠唤醒（`isSleepWakeGap` 纯函数可单测）。仅当 `running === true` 且存在活跃监听范围时，逐个 scope 先优雅停止旧 `dws` 子进程、等待退出后再启动新子进程，避免同 scope 双进程并存；不中断正在进行的 Bot 任务，不修改配置 / jobs / seen，并提示“检测到系统休眠唤醒，已自动重连监听”。唤醒检测定时器 `unref` 且在 `deactivate` 时清理。
-- 监听进程退出仍按 `3s → 10s → 30s → 60s` 退避重连；第 5 次失败进入 `error` 状态并仅发送 1 次桌面告警。之后不再永久放弃，而是调度每 5 分钟（`300000ms`）一次的低频探活重试：继续失败保持 `error` 且不再重复告警；一旦重启收到 `ready`，清零失败计数并恢复快速退避与绿色状态栏。`stop` / `halt` / `deactivate` / `stopScope` / `clearReconnectState` 会清理全部重连与低频探活定时器。
+- `Rule.targetChatId?: string`（默认 `''`）：仅 `mode === 'exec'` 允许非空；支持纯 chat ID 或 `chat:` / `orca_session_id:` 前缀（自动去除），长度 ≤ 128，不含空白与控制字符。
+- `Rule.expiresAt?: string`（默认 `''`，合法时为 ISO-8601）：启用规则到期后自动停用并热回收监听。
+- `bridge.listRules` → `{ running, profile, rules: [...] }`，每条含 `id/name/enabled/kind/targets/bot/targetChatId/mode/sessionMode/matchMode/prefix/allowedSenders/expiresAt/listenerStatus`。
+- `bridge.upsertRule`：入参 `{ rule, labels?, autoStart? }`，返回 `{ ok, action, rule, running, listeners, notice }`。
+- `bridge.removeRule`：入参 `{ id }`，返回 `{ ok, removed, remainingCount, running, listeners }`。
+- 面板 `panel/model.mjs` 与 `panel/panel.js` 完整保留并透传 `targetChatId`、`expiresAt` 与上游 `excludeWords`；规则编辑器可查看及编辑对应字段。

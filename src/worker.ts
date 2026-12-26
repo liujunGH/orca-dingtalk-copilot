@@ -1,7 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Config, DiagnosticEntry, InspectResult, Job, JobCounts, PersonOption, Rule, Snapshot } from './protocol'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +9,9 @@ import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   AI_REPLY_PREFIX,
+  resolveAiReplyPrefix,
+  formatAiReply,
+  isAiReplyContent,
   AGGREGATION,
   MAX_MESSAGE_CHARS,
   MAX_LISTENER_SCOPES,
@@ -28,6 +31,7 @@ import {
   MAX_RECONNECT_FAILURES,
   buildSimulationEvent,
   buildJobChatTitle,
+  buildFixChatTitle,
   jobKey,
   sessionKey,
   aggregationKey,
@@ -62,7 +66,12 @@ import {
   expireRulesInConfig,
   LOW_FREQUENCY_RETRY_MS,
   SLEEP_WAKE_TICK_MS,
-  isSleepWakeGap
+  isSleepWakeGap,
+  containsNoReplyMarker,
+  containsInternalMarker,
+  parseNoReplyDirective,
+  parseReplyEnvelope,
+  parseFixReplyEnvelope
 } from './core.mjs'
 import {
   STORAGE_LIMITS,
@@ -136,8 +145,8 @@ type MessageBatch = {
 }
 
 const ACTIVE_STATUSES = new Set(['queued', 'working', 'sending'])
-const TERMINAL_STATUSES = new Set(['sent', 'rejected', 'simulated', 'cancelled', 'executed'])
-const BRIDGE_SENDER = 'dingtalk-personal-copilot'
+const TERMINAL_STATUSES = new Set(['sent', 'rejected', 'simulated', 'cancelled', 'executed', 'skipped'])
+const BRIDGE_SENDER = 'dingtalk-copilot-direct'
 const ERROR_STAGE_LABELS: Record<string, string> = {
   bot: 'Bot 调用失败',
   timeout: '等待 Bot 超时',
@@ -213,7 +222,10 @@ export default async function activate(orca: OrcaWorkerApi) {
   const scopeStatuses = new Map<string, string>()
   const activeTasks = new Map<string, Promise<void>>()
   const jobControllers = new Map<string, AbortController>()
+  const fixControllers = new Map<string, AbortController>()
   const activeBots = new Set<string>()
+  const BUG_BOT_NAME = 'Bug 排查修复'
+  const FIX_POLL_INTERVAL_MS = 15000
   const activeConversations = new Set<string>()
   const diagnostics: DiagnosticEntry[] = []
   const diagnosticPayloads = new Map<string, DiagnosticReplay>()
@@ -224,7 +236,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   const lastAutoAt = new Map<string, number>()
   const recentMessages = new Map<string, BufferedEvent[]>()
   const activeBatches = new Map<string, MessageBatch>()
-  const mediaRoot = join(tmpdir(), 'dingtalk-personal-copilot-media')
+  const mediaRoot = join(tmpdir(), 'dingtalk-copilot-direct-media')
   let selfOpenId = ''
   let running = false
   let starting = false
@@ -278,13 +290,22 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
 
   const displayJob = (job: Job): Job => {
+    const conversationName = discoveredNames.get(job.profile)?.get(job.conversation) || job.conversationName || config.labels?.[job.conversation]
+    if (job.status === 'skipped') {
+      const { sessionChat: _ignored, ...rest } = job
+      return {
+        ...rest,
+        ...(conversationName ? { conversationName } : {}),
+        hasSession: false,
+        sessionMapped: false
+      }
+    }
     const rule = config.rules.find(item => item.id === job.ruleId)
     const topicMode = rule?.sessionMode === 'topic'
     const mappedChat = !job.simulated && !topicMode ? sessions[sessionKey(job)] : undefined
     const topicMapped = topicMode && !job.simulated && Boolean(job.sessionChat) &&
       Boolean((sessionPools[sessionKey(job)] || []).some(item => item.chat === job.sessionChat))
     const chat = topicMode ? job.sessionChat : (mappedChat ?? job.sessionChat)
-    const conversationName = discoveredNames.get(job.profile)?.get(job.conversation) || job.conversationName || config.labels?.[job.conversation]
     return {
       ...job,
       ...(conversationName ? { conversationName } : {}),
@@ -339,7 +360,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   const captureDiagnosticPayload = (event: any): DiagnosticReplay | null => {
     if (!event || event.simulated === true) return null
     if (!config.profile) return null
-    if (eventSafetyReason(event)) return null
+    if (eventSafetyReason(event, { aiReplyPrefix: resolveAiReplyPrefix(config) })) return null
     const normalized = normalizeEvent(event)
     if (!normalized) return null
     if (selfOpenId && normalized.sender_open_dingtalk_id === selfOpenId) return null
@@ -496,6 +517,62 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   const ruleForJobTopic = (job: Job) => config.rules.find(rule => rule.id === job.ruleId)?.sessionMode === 'topic'
 
+  const commitJobSession = (job: Job, rule: Rule | undefined, chat: string, chatTitle = '') => {
+    if (!rule || job.simulated || !chat) return
+    const key = sessionKey(job)
+    if (rule.sessionMode === 'continuous') {
+      rememberSession(sessions, key, chat)
+    } else if (rule.sessionMode === 'topic') {
+      const conversationName = discoveredNames.get(job.profile)?.get(job.conversation) ||
+        job.conversationName || config.labels?.[job.conversation] || ''
+      const title = chatTitle || buildJobChatTitle(job, rule, conversationName)
+      upsertTopicSession(key, {
+        chat,
+        title,
+        question: job.question.replace(/\s+/g, ' ').trim().slice(0, 300),
+        messageIds: [...(job.sourceMessageIds || []), job.message],
+        issueKeys: job.issueKeys || []
+      })
+    }
+  }
+
+  const markJobSkipped = (job: Job, reason: string, options: { manualInterjection?: boolean; fromSync?: boolean } = {}) => {
+    const cleanReason = (reason || 'Bot 判定无需回复').slice(0, 240)
+    delete job.sessionChat
+    delete job.internalNotes
+    job.answer = ''
+    job.status = 'skipped'
+    job.skipReason = cleanReason
+    delete job.error
+    delete job.errorStage
+    delete job.autoHeld
+    delete job.auto
+    delete job.reviewNote
+    if (options.manualInterjection) job.manualInterjection = true
+    archiveJob(job)
+    if (!job.simulated) {
+      const skippedRule = config.rules.find(item => item.id === job.ruleId)
+      const skippedEventType = ['group', 'all-group', 'at-me'].includes(skippedRule?.kind || '')
+        ? 'user_im_message_receive_group'
+        : 'user_im_message_receive_o2o'
+      pushDiagnostic({
+        type: skippedEventType,
+        message_id: job.message,
+        conversation_id: job.conversation,
+        sender_open_dingtalk_id: job.sender,
+        sender: job.senderName,
+        content: job.question
+      }, `${REJECTION_REASON_LABELS['no-reply']}：${cleanReason}`, {
+        ruleName: job.ruleName,
+        suggestedRuleId: job.ruleId
+      })
+    }
+    if (options.fromSync) return `已从原会话读取到 Bot 判定无需回复（${cleanReason}），已跳过发送。`
+    if (job.simulated) return `模拟结果：Bot 判定无需回复（${cleanReason}）；未向钉钉发送。`
+    if (job.manualTrigger) return `手动触发结果：Bot 判定无需回复（${cleanReason}）；未向钉钉发送。`
+    return `Bot 判定无需回复（${cleanReason}），已跳过发送。`
+  }
+
   const updateTopicSessionReply = (job: Job, sentId: string, answer: string) => {
     if (!job.sessionChat) return
     const pool = sessionPools[sessionKey(job)]
@@ -530,11 +607,203 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   const idleSignal = () => taskControl.signal.aborted ? new AbortController().signal : taskControl.signal
 
+  type ResolvedReply = {
+    reply: string
+    internalNotes?: string
+    interceptedReason?: string
+  }
+
+  const resolveReplyPayload = (answer: string, rule: Rule | undefined, simulated: boolean): ResolvedReply => {
+    const envelope = parseReplyEnvelope(answer)
+    if (envelope.kind === 'malformed') {
+      return { reply: envelope.reply, interceptedReason: envelope.reason }
+    }
+    if (envelope.kind === 'plain' && rule?.mode === 'auto' && !simulated &&
+        typeof rule.replyPrompt === 'string' && /\[\[\s*REPLY\s*\]\]/i.test(rule.replyPrompt)) {
+      return {
+        reply: envelope.reply,
+        interceptedReason: '回复未按双段协议输出 [[REPLY]] 标记，已拦截自动发送，请人工审核后再发。'
+      }
+    }
+    return {
+      reply: envelope.reply,
+      ...(envelope.internal ? { internalNotes: envelope.internal } : {})
+    }
+  }
+
+  const applyFixAnswer = (job: Job, rawAnswer: string) => {
+    const parsed = parseFixReplyEnvelope(rawAnswer)
+    const fallbackText = parsed.reply || rawAnswer
+    const trimmedReply = fallbackText.length > MAX_MESSAGE_CHARS
+      ? fallbackText.slice(0, MAX_MESSAGE_CHARS - 1) + '…'
+      : fallbackText
+    job.fixStatus = 'ready'
+    job.fixAnswer = trimmedReply
+    if (parsed.kind === 'structured' && parsed.internal) {
+      job.fixInternal = parsed.internal
+    } else if (parsed.kind === 'plain' && rawAnswer.trim() !== trimmedReply.trim()) {
+      job.fixInternal = rawAnswer.trim()
+    } else {
+      delete job.fixInternal
+    }
+    if (parsed.kind === 'malformed' && parsed.reason) {
+      job.fixError = parsed.reason
+    } else {
+      delete job.fixError
+    }
+    archiveJob(job)
+  }
+
+  const notifyFixReady = (job: Job) => {
+    if (config.notifyReview === false) return
+    const who = job.senderName || job.conversationName || job.ruleName
+    notify('钉钉个人副驾驶 · 修复完成待发复测通知', `${who}：${job.issueKeys?.join('、') || job.question.slice(0, 60)}`)
+  }
+
+  const startFixPoll = (job: Job) => {
+    if (deactivated || job.fixStatus !== 'working' || !job.fixSessionChat || !job.fixRequestId) return
+    if (fixControllers.has(job.id)) return
+    const controller = new AbortController()
+    fixControllers.set(job.id, controller)
+    const signal = controller.signal
+    void (async () => {
+      try {
+        while (!deactivated && !signal.aborted && job.fixStatus === 'working') {
+          try {
+            const history = await readFixHistory(job, signal)
+            if (signal.aborted || deactivated || job.fixStatus !== 'working') break
+            if (history?.failure) {
+              job.fixStatus = 'failed'
+              job.fixError = `Bug 修复 Bot 处理失败：${history.failure}`
+              notice = `修复任务失败：${job.fixError}`
+              await persist().catch(() => {})
+              post()
+              notifyAlert('钉钉个人副驾驶 · Bug 修复失败', `${job.senderName || job.ruleName}\n${job.fixError}`)
+              break
+            }
+            if (history?.answer) {
+              applyFixAnswer(job, history.answer)
+              notice = 'Bug 修复已完成，请在面板确认后发送复测通知。'
+              await persist().catch(() => {})
+              post()
+              notifyFixReady(job)
+              break
+            }
+          } catch (error) {
+            if (signal.aborted || deactivated) break
+          }
+          await delay(FIX_POLL_INTERVAL_MS, undefined, { signal }).catch(() => {})
+        }
+      } finally {
+        if (fixControllers.get(job.id) === controller) fixControllers.delete(job.id)
+      }
+    })()
+  }
+
+  const mergeJobIssueKeys = (job: Job) => {
+    const mergedKeys = extractIssueKeys(
+      Array.isArray(job.issueKeys) ? job.issueKeys.join(' ') : '',
+      job.syncedNotes || '',
+      job.internalNotes || '',
+      job.answer || '',
+      job.question || '',
+      job.quotedText || ''
+    )
+    if (mergedKeys.length) job.issueKeys = mergedKeys
+  }
+
+  const applySyncedAnswerToSentJob = (job: Job, rawAnswer: string) => {
+    const noReply = parseNoReplyDirective(rawAnswer)
+    if (noReply.kind === 'skip') {
+      job.syncedNotes = rawAnswer.trim()
+      job.syncedAt = new Date().toISOString()
+      return { structured: false, skipped: true }
+    }
+    const envelope = parseReplyEnvelope(rawAnswer)
+    job.syncedAt = new Date().toISOString()
+    if (envelope.kind === 'structured') {
+      job.syncedNotes = envelope.internal || envelope.reply
+      job.correctionStatus = 'draft'
+      job.correctionAnswer = envelope.reply
+      delete job.correctionNote
+      delete job.correctionError
+      mergeJobIssueKeys(job)
+      return { structured: true, skipped: false }
+    }
+    if (envelope.kind === 'malformed') {
+      job.syncedNotes = rawAnswer.trim()
+      job.correctionStatus = 'draft'
+      job.correctionAnswer = envelope.reply
+      job.correctionNote = envelope.reason
+      delete job.correctionError
+      mergeJobIssueKeys(job)
+      return { structured: false, malformed: true, skipped: false }
+    }
+    job.syncedNotes = rawAnswer.trim()
+    if (!job.correctionStatus || job.correctionStatus === 'draft') {
+      job.correctionNote = '原会话最新回复未含 [[REPLY]] 标记，已存入「讨论后最新结论」；转交修复将自动带上，如需补发钉钉请手动精简编辑。'
+    }
+    mergeJobIssueKeys(job)
+    return { structured: false, skipped: false }
+  }
+
+  const buildFixHandoffPrompt = (job: Job, note = '') => {
+    mergeJobIssueKeys(job)
+    const keys = Array.isArray(job.issueKeys) && job.issueKeys.length ? job.issueKeys.join('、') : '未识别（请结合排查记录确认）'
+    const parts = [
+      '这是 owner 通过「钉钉个人副驾驶」明确授权转交的 Bug 修复任务。',
+      '授权边界：允许在 `/Users/wangdasheng/Documents/project` 下复现排查、最小代码修复、本地自测与代码审查、推送迭代/test 分支并部署 TEST 环境验证；禁止合入 `master`、禁止发布生产、禁止直接操作钉钉或对外发送消息。',
+      `来源信息：规则「${job.ruleName}」，测试反馈人：${job.senderName || job.sender}，来源会话：${job.conversationName || job.conversation}`,
+      `关联任务号：${keys}`,
+      `原始钉钉问题：\n${job.question}`
+    ]
+    if (Array.isArray(job.mediaFiles) && job.mediaFiles.length) {
+      parts.push(`本地截图路径（可用 Read 查看）：\n${job.mediaFiles.map(f => `- ${f}`).join('\n')}`)
+    }
+    if (job.internalNotes) {
+      parts.push(`测试问题排查 Bot 的初始内部排查结论：\n${job.internalNotes}`)
+    } else if (job.answer) {
+      parts.push(`已/拟回复给测试的内容：\n${job.answer}`)
+    }
+    if (job.syncedNotes && job.syncedNotes !== job.internalNotes) {
+      parts.push(`owner 在 Orca 讨论后的最新排查结论（请以此为准）：\n${job.syncedNotes}`)
+    }
+    if (note.trim()) {
+      parts.push(`owner 补充要求：\n${note.trim()}`)
+    }
+    parts.push([
+      '完成修复、自测并部署测试环境后，请在回复开头严格按以下标记输出一段发给测试人员的复测通知（1–3 句中文，不写代码路径/SQL/内部标签），下方再附根因、修改文件、commit 与验证摘要：',
+      '[[FIX_REPLY]]',
+      '已修复并部署测试环境（简述修了什么/注意事项），麻烦复测下，有问题随时反馈。',
+      '[[/FIX_REPLY]]'
+    ].join('\n'))
+    return parts.join('\n\n')
+  }
+
   async function readJobHistory(job: Job) {
     const chat = job.sessionChat || sessions[sessionKey(job)]
     if (!chat || !job.requestId) return null
     const transcript = await cli(['agent', 'read', `orca_session_id:${chat}`, '--limit', '100'], '', idleSignal())
-    return { chat, ...analyzeTranscript(transcript, job.requestId, null) }
+    const jobCreatedMs = Date.parse(job.createdAt) || 0
+    const hasNewerInSameChat = jobs.some(other =>
+      other.id !== job.id &&
+      !other.simulated &&
+      (other.sessionChat || sessions[sessionKey(other)]) === chat &&
+      (Date.parse(other.createdAt) || 0) > jobCreatedMs
+    )
+    return {
+      chat,
+      state: typeof transcript?.state === 'string' ? transcript.state : '',
+      hasNewerInSameChat,
+      ...analyzeTranscript(transcript, job.requestId, null, { allowTailFallback: !hasNewerInSameChat })
+    }
+  }
+
+  async function readFixHistory(job: Job, signal = idleSignal()) {
+    const chat = job.fixSessionChat
+    if (!chat || !job.fixRequestId) return null
+    const transcript = await cli(['agent', 'read', `orca_session_id:${chat}`, '--limit', '100'], '', signal)
+    return { chat, ...analyzeTranscript(transcript, job.fixRequestId, null, { allowTailFallback: true }) }
   }
 
   const clearAggregation = () => {
@@ -666,9 +935,42 @@ export default async function activate(orca: OrcaWorkerApi) {
     return { files, errors }
   }
 
+  async function deliverDingtalkReply(
+    job: Job,
+    answer: string,
+    signal = taskControl.signal,
+    options?: { idempotencyKey?: string }
+  ) {
+    if (typeof answer !== 'string' || !answer.trim() || answer.length > MAX_MESSAGE_CHARS) {
+      throw new Error(`回复为空或超过 ${MAX_MESSAGE_CHARS} 字，请编辑后发送`)
+    }
+    if (containsNoReplyMarker(answer) || containsInternalMarker(answer)) {
+      throw new Error('回复包含内部标记（如 [[NO_REPLY]] / [[REPLY]] / [[FIX_REPLY]]），禁止发送；请删除标记后再发送，或忽略此任务')
+    }
+    let confirmed = false
+    let sendError: unknown = null
+    let sentMessageId = ''
+    try {
+      const body = formatAiReply(answer, resolveAiReplyPrefix(config))
+      const result = await runJson(config.dwsPath, replyArgs(job, options), body, signal)
+      confirmed = Boolean(deliveryConfirmed(result))
+      if (confirmed) {
+        sentMessageId = typeof result?.messageId === 'string' && result.messageId
+          ? result.messageId
+          : (typeof result?.openMessageId === 'string' ? result.openMessageId : '')
+      } else sendError = new Error('未收到送达确认回执')
+    } catch (error) {
+      sendError = error
+    }
+    return { confirmed, sentMessageId, sendError }
+  }
+
   async function sendReply(job: Job, answer: string, signal = taskControl.signal) {
     if (typeof answer !== 'string' || !answer.trim() || answer.length > MAX_MESSAGE_CHARS) {
       throw new Error(`回复为空或超过 ${MAX_MESSAGE_CHARS} 字，请编辑后发送`)
+    }
+    if (containsNoReplyMarker(answer) || containsInternalMarker(answer)) {
+      throw new Error('回复包含内部标记（如 [[NO_REPLY]] / [[REPLY]] / [[FIX_REPLY]]），禁止发送；请删除标记后再发送，或忽略此任务')
     }
     job.answer = answer
     if (job.simulated) {
@@ -699,20 +1001,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
     post()
 
-    let confirmed = false
-    let sendError: unknown = null
-    let sentMessageId = ''
-    try {
-      const result = await runJson(config.dwsPath, replyArgs(job), `${AI_REPLY_PREFIX}\n${answer}`, signal)
-      confirmed = Boolean(deliveryConfirmed(result))
-      if (confirmed) {
-        sentMessageId = typeof result?.messageId === 'string' && result.messageId
-          ? result.messageId
-          : (typeof result?.openMessageId === 'string' ? result.openMessageId : '')
-      } else sendError = new Error('未收到送达确认回执')
-    } catch (error) {
-      sendError = error
-    }
+    const { confirmed, sentMessageId, sendError } = await deliverDingtalkReply(job, answer, signal)
     if (confirmed) {
       if (sentMessageId) job.replyMessageId = sentMessageId.slice(0, 256)
       if (ruleForJobTopic(job)) updateTopicSessionReply(job, sentMessageId, answer)
@@ -928,7 +1217,6 @@ export default async function activate(orca: OrcaWorkerApi) {
         if (targetChat) {
           const busy = await probeSessionBusy(targetChat, signal)
           if (busy) {
-            delete sessions[key]
             targetChat = ''
             notice = '原 Orca 会话仍在处理上一条任务，已自动开启新会话隔离，避免回答串台。'
             post()
@@ -1020,17 +1308,6 @@ export default async function activate(orca: OrcaWorkerApi) {
       }
       job.sessionChat = chat
       job.requestId = requestId
-      if (!job.simulated && rule.sessionMode === 'continuous') {
-        rememberSession(sessions, key, chat)
-      } else if (!job.simulated && rule.sessionMode === 'topic') {
-        upsertTopicSession(key, {
-          chat,
-          title: chatTitle,
-          question: job.question.replace(/\s+/g, ' ').trim().slice(0, 300),
-          messageIds: [...(job.sourceMessageIds || []), job.message],
-          issueKeys: job.issueKeys || []
-        })
-      }
       try {
         await persist()
       } catch {
@@ -1076,12 +1353,26 @@ export default async function activate(orca: OrcaWorkerApi) {
         const detail = lastPollError ? `；最近错误：${cleanErrorText(lastPollError, 120)}` : ''
         throw new Error(`等待 ${config.timeoutSeconds} 秒仍未取得回复${detail}`)
       }
-      if ((job.simulated || !execOnly) && answer.length > MAX_MESSAGE_CHARS) {
-        stage = 'response'
-        throw new Error(`回复超过 ${MAX_MESSAGE_CHARS} 字，请到 Orca 原会话查看`)
+      const noReply = parseNoReplyDirective(answer)
+      if (noReply.kind === 'skip') {
+        notice = markJobSkipped(job, noReply.reason, { manualInterjection })
+        try {
+          await persist()
+        } catch {
+          await halt('插件存储写入失败，已停止监听。', { preserveErrors: true })
+          return
+        }
+        post()
+        return
       }
-      job.answer = answer
       if (execOnly && !job.simulated) {
+        if (answer.length > MAX_MESSAGE_CHARS && false) {
+          // execOnly outputs are local and allowed to exceed MAX_MESSAGE_CHARS
+        }
+        commitJobSession(job, rule, chat, chatTitle)
+        job.answer = answer
+        delete job.internalNotes
+        delete job.skipReason
         job.execOnly = true
         if (manualInterjection) job.manualInterjection = true
         job.status = 'executed'
@@ -1098,6 +1389,35 @@ export default async function activate(orca: OrcaWorkerApi) {
           return
         }
         post()
+        return
+      }
+      const resolved = resolveReplyPayload(answer, rule, Boolean(job.simulated))
+      if (resolved.reply.length > MAX_MESSAGE_CHARS) {
+        stage = 'response'
+        throw new Error(`对外回复超过 ${MAX_MESSAGE_CHARS} 字，请到 Orca 原会话查看`)
+      }
+      commitJobSession(job, rule, chat, chatTitle)
+      job.answer = resolved.reply
+      if (resolved.internalNotes) job.internalNotes = resolved.internalNotes
+      else delete job.internalNotes
+      delete job.skipReason
+      if (noReply.kind === 'leaked' || resolved.interceptedReason) {
+        job.status = 'review'
+        delete job.auto
+        delete job.autoHeld
+        if (manualInterjection) job.manualInterjection = true
+        job.reviewNote = noReply.kind === 'leaked' ? noReply.reason : resolved.interceptedReason
+        notice = job.simulated
+          ? '模拟回复包含内部标记或格式异常，已转为待审核，不会发送。'
+          : '检测到回复包含内部标记或未按双段协议输出，已拦截自动发送并转为待审核。'
+        try {
+          await persist()
+        } catch {
+          await halt('插件存储写入失败，已停止监听。', { preserveErrors: true })
+          return
+        }
+        post()
+        if (!job.simulated) notifyReview(job)
         return
       }
       job.status = 'review'
@@ -1147,7 +1467,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         job.auto = true
         lastAutoAt.set(`${job.ruleId}\0${job.conversation}`, Date.now())
         try {
-          await sendReply(job, answer, signal)
+          await sendReply(job, job.answer, signal)
         } catch (error) {
           if (signal.aborted || job.status === 'cancelled') {
             await finishAborted(job)
@@ -1537,7 +1857,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       for (const ruleId of ruleIds) {
         const rule = config.rules.find(item => item.id === ruleId && item.enabled)
         if (!rule) continue
-        const result = evaluateEvent(rule, event)
+        const result = evaluateEvent(rule, event, { aiReplyPrefix: resolveAiReplyPrefix(config) })
         if (result.matched) {
           const question = result.accepted || cleanMessageContent(event.content) || event.content
           await createJobRecord(rule, event, question, {
@@ -1552,7 +1872,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       return
     }
     const content = typeof event.content === 'string' ? event.content : ''
-    if (content.trimStart().startsWith(AI_REPLY_PREFIX)) return
+    const aiPrefix = resolveAiReplyPrefix(config)
+    if (isAiReplyContent(content, aiPrefix)) return
     if (selfOpenId && event.sender_open_dingtalk_id === selfOpenId) return
     const key = aggregationKey(config.profile, event)
     const buffered = bufferedFromEvent(event)
@@ -1560,7 +1881,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     let matchInfo: ReturnType<typeof evaluateEvent> | null = null
     for (const rule of config.rules) {
       if (!rule.enabled) continue
-      const result = evaluateEvent(rule, event)
+      const result = evaluateEvent(rule, event, { aiReplyPrefix: aiPrefix })
       if (result.matched) {
         matchedRule = rule
         matchInfo = result
@@ -1961,6 +2282,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       clearInterval(expiryTimer)
       expiryTimer = null
     }
+    for (const controller of fixControllers.values()) controller.abort()
+    fixControllers.clear()
     await stop()
   }
   post()
@@ -1968,7 +2291,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   let navigation: string | null = null
   orca.commands.register('bridge.showRules', async () => {
     navigation = 'rules'
-    await cli(['plugin', 'open', 'local.dingtalk-personal-copilot'])
+    await cli(['plugin', 'open', 'local.dingtalk-copilot-direct'])
     orca.panels.post('bridge.navigate', { tab: 'rules' })
   })
   orca.panels.handle('bridge.navigation', () => { const tab = navigation; navigation = null; return tab })
@@ -1986,7 +2309,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     const query = typeof input?.query === 'string' ? input.query.trim().slice(0, 200).toLowerCase() : ''
     const matches = jobs.filter(job =>
       (status === 'all' || (status === 'active' ? ACTIVE_STATUSES.has(job.status) : job.status === status)) &&
-      (!query || [job.ruleName, job.senderName, job.conversationName, job.question, job.answer]
+      (!query || [job.ruleName, job.senderName, job.conversationName, job.question, job.answer, job.skipReason]
         .some(value => typeof value === 'string' && value.toLowerCase().includes(query))))
       .sort((a, b) => Number(TERMINAL_STATUSES.has(a.status)) - Number(TERMINAL_STATUSES.has(b.status)) ||
         b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
@@ -2554,7 +2877,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       const event = normalizeEvent(payload.event)
       if (!event) throw new Error('事件格式异常，无法手动触发')
       if (event.simulated === true) throw new Error('模拟消息不能作为手动触发来源')
-      const safety = eventSafetyReason(event)
+      const safety = eventSafetyReason(event, { aiReplyPrefix: resolveAiReplyPrefix(config) })
       if (safety === 'ai-tag') throw new Error('AI 回复标记消息不会手动触发（防循环）')
       if (safety === 'invalid') throw new Error('事件字段不完整，无法手动触发')
       if (selfOpenId && event.sender_open_dingtalk_id === selfOpenId) {
@@ -2636,7 +2959,14 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   orca.panels.handle('bridge.approve', async ({ id, answer }) => {
     const job = jobs.find(item => item.id === id)
-    if (!job || job.status !== 'review') throw new Error('任务已处理或状态不允许发送')
+    const canApproveUnknown = Boolean(
+      job &&
+      job.status === 'unknown' &&
+      !job.execOnly &&
+      !['send', 'storage'].includes(job.errorStage || '') &&
+      !job.auto
+    )
+    if (!job || (job.status !== 'review' && !canApproveUnknown)) throw new Error('任务已处理或状态不允许发送')
     if (taskControl.signal.aborted) taskControl = new AbortController()
     await sendReply(job, answer)
     return snapshot()
@@ -2700,20 +3030,36 @@ export default async function activate(orca: OrcaWorkerApi) {
   orca.panels.handle('bridge.retryJob', async ({ id }) => {
     const job = jobs.find(item => item.id === id)
     if (!job) throw new Error('任务不存在或已被清理')
-    if (job.status !== 'review' && !(job.status === 'unknown' && ['bot', 'timeout', 'response', 'session'].includes(job.errorStage || '') && !job.auto)) throw new Error('只能重新生成待审核或明确未发送的失败任务')
+    if (job.status !== 'review' && job.status !== 'skipped' && !(job.status === 'unknown' && ['bot', 'timeout', 'response', 'session'].includes(job.errorStage || '') && !job.auto)) throw new Error('只能重新生成待审核、已跳过或明确未发送的失败任务')
     if (pending.length >= STORAGE_LIMITS.maxUnfinished) throw new Error('待处理列表已满，请稍后再试')
-    const execOnly = isExecJob(job, config.rules.find(item => item.id === job.ruleId))
+    const rule = config.rules.find(item => item.id === job.ruleId)
+    const execOnly = isExecJob(job, rule)
     if (job.status === 'unknown') {
       const history = await readJobHistory(job).catch(() => null)
       if (history?.answer && !history.failure) {
+        const noReply = parseNoReplyDirective(history.answer)
+        if (noReply.kind === 'skip') {
+          notice = markJobSkipped(job, noReply.reason, { manualInterjection: history.manual, fromSync: true })
+          try {
+            await persist()
+          } catch {
+            await halt('插件存储写入失败，已停止监听。', { preserveErrors: true })
+            return snapshot()
+          }
+          post()
+          return snapshot()
+        }
         if (execOnly && !job.simulated) {
+          commitJobSession(job, rule, history.chat)
           job.execOnly = true
           job.answer = history.answer
+          delete job.internalNotes
           job.status = 'executed'
           delete job.error
           delete job.errorStage
           delete job.autoHeld
           delete job.auto
+          delete job.skipReason
           if (history.manual) job.manualInterjection = true
           archiveJob(job)
           notice = '已从原会话读取到已有输出；不回钉钉。'
@@ -2726,22 +3072,35 @@ export default async function activate(orca: OrcaWorkerApi) {
           post()
           return snapshot()
         }
-        if (history.answer.length > MAX_MESSAGE_CHARS) throw new Error(`回复超过 ${MAX_MESSAGE_CHARS} 字，请到 Orca 原会话查看`)
+        const resolved = resolveReplyPayload(history.answer, rule, Boolean(job.simulated))
+        if (resolved.reply.length > MAX_MESSAGE_CHARS) throw new Error(`对外回复超过 ${MAX_MESSAGE_CHARS} 字，请到 Orca 原会话查看`)
+        commitJobSession(job, rule, history.chat)
         if (execOnly) job.execOnly = true
-        job.answer = history.answer
+        job.answer = resolved.reply
+        if (resolved.internalNotes) job.internalNotes = resolved.internalNotes
+        else delete job.internalNotes
         job.status = 'review'
         delete job.error
         delete job.errorStage
         delete job.autoHeld
         delete job.auto
-        if (history.manual) {
+        delete job.skipReason
+        if (noReply.kind === 'leaked') {
+          if (history.manual) job.manualInterjection = true
+          job.reviewNote = noReply.reason
+        } else if (resolved.interceptedReason) {
+          if (history.manual) job.manualInterjection = true
+          job.reviewNote = resolved.interceptedReason
+        } else if (history.manual) {
           job.manualInterjection = true
           job.reviewNote = '检测到该会话中有人工插话，已转为待审核，不会自动发送。'
         }
-        ensureManualReviewNote(job, config.rules.find(item => item.id === job.ruleId))
-        notice = job.simulated
-          ? '已从原会话读取到已有回复，未重新调用 Bot；请核对，不会发送到钉钉。'
-          : '已从原会话读取到已有回复，未重新调用 Bot；请审核后发送。'
+        ensureManualReviewNote(job, rule)
+        notice = (noReply.kind === 'leaked' || resolved.interceptedReason)
+          ? '已从原会话读取到已有回复（含内部标记），请审核或忽略。'
+          : job.simulated
+            ? '已从原会话读取到已有回复，未重新调用 Bot；请核对，不会发送到钉钉。'
+            : '已从原会话读取到已有回复，未重新调用 Bot；请审核后发送。'
         try {
           await persist()
         } catch {
@@ -2753,12 +3112,21 @@ export default async function activate(orca: OrcaWorkerApi) {
       }
     }
     if (taskControl.signal.aborted) taskControl = new AbortController()
+    const wasSkipped = job.status === 'skipped'
     if (execOnly) job.execOnly = true
     job.answer = ''
     delete job.error
     delete job.errorStage
     delete job.autoHeld
     delete job.auto
+    delete job.skipReason
+    if (wasSkipped) {
+      delete job.reviewNote
+      if (!job.simulated && rule?.mode === 'auto') {
+        job.manualTrigger = true
+        job.reviewNote = '手动重新生成已跳过任务，已强制进入待审核，不会自动发送。'
+      }
+    }
     job.status = 'queued'
     pending.push(job)
     notice = execOnly ? '正在重新执行…' : '正在重新生成回复…'
@@ -2781,9 +3149,12 @@ export default async function activate(orca: OrcaWorkerApi) {
   orca.panels.handle('bridge.syncResult', async ({ id }) => {
     const job = jobs.find(item => item.id === id)
     if (!job) throw new Error('任务不存在或已被清理')
-    if (job.status !== 'unknown') throw new Error('只能为待确认任务同步结果')
-    if (job.errorStage === 'send' || job.errorStage === 'storage' || job.auto === true) {
+    if (!['unknown', 'review', 'sent'].includes(job.status)) throw new Error('只能为待确认、待审核或已送达任务同步最新回复')
+    if (job.status === 'unknown' && (job.errorStage === 'send' || job.errorStage === 'storage' || job.auto === true)) {
       throw new Error('该任务已进入发送或存储阶段，发送结果待确认，不能同步结果；请先在钉钉原会话核对后再解除待确认')
+    }
+    if (job.status === 'sent' && (job.simulated || job.execOnly)) {
+      throw new Error('模拟或仅执行任务不支持同步最新结论')
     }
     let history: Awaited<ReturnType<typeof readJobHistory>> = null
     try {
@@ -2792,38 +3163,85 @@ export default async function activate(orca: OrcaWorkerApi) {
       throw new Error(`读取 Orca 原会话失败：${cleanErrorText(error)}`)
     }
     if (!history) throw new Error('该任务没有可同步的 Orca 会话记录')
+    if (job.status === 'sent') {
+      if (history.state === 'working') {
+        notice = '原排查会话仍在回复中，请稍候再同步最新结论。'
+      } else if (history.failure) {
+        notice = `原会话最近一轮处理失败：${history.failure}`
+      } else if (history.answer) {
+        const synced = applySyncedAnswerToSentJob(job, history.answer)
+        archiveJob(job)
+        notice = synced.structured
+          ? '已同步讨论后最新回复与结论（可点「补发更正」发给对方，转交修复也将自动带上）。'
+          : synced.malformed
+            ? '已同步讨论后最新回复（含内部标记），如需补发请先清理标记。'
+            : '已同步讨论后最新结论（未含 [[REPLY]] 标记，转交修复将自动带上）。'
+      } else {
+        notice = history.hasNewerInSameChat
+          ? '原请求已超出会话读取窗口且该会话已有更新任务，未盲目读取尾部回复。'
+          : '原会话暂未找到最新完整回复；Bot 可能仍在处理，或记录已超出读取窗口。'
+      }
+      try {
+        await persist()
+      } catch {
+        await halt('插件存储写入失败，已停止监听。', { preserveErrors: true })
+        return snapshot()
+      }
+      post()
+      return snapshot()
+    }
     if (history.failure) {
       job.errorStage = 'response'
       job.error = describeJobError(new Error(`Orca Bot 回复失败：${history.failure}`), 'response')
       notice = '已从原会话读取到 Bot 失败信息；未发送任何回复。'
     } else if (history.answer) {
-      const execOnly = isExecJob(job, config.rules.find(item => item.id === job.ruleId))
-      if (execOnly && !job.simulated) {
+      const rule = config.rules.find(item => item.id === job.ruleId)
+      const execOnly = isExecJob(job, rule)
+      const noReply = parseNoReplyDirective(history.answer)
+      if (noReply.kind === 'skip') {
+        notice = markJobSkipped(job, noReply.reason, { manualInterjection: history.manual, fromSync: true })
+      } else if (execOnly && !job.simulated) {
+        commitJobSession(job, rule, history.chat)
         job.execOnly = true
         job.answer = history.answer
+        delete job.internalNotes
         job.status = 'executed'
         delete job.error
         delete job.errorStage
         delete job.autoHeld
+        delete job.skipReason
         if (history.manual) job.manualInterjection = true
         archiveJob(job)
         notice = '已从 Orca 原会话同步到 Bot 输出；不回钉钉。'
       } else {
-        if (history.answer.length > MAX_MESSAGE_CHARS) throw new Error(`回复超过 ${MAX_MESSAGE_CHARS} 字，请到 Orca 原会话查看`)
+        const resolved = resolveReplyPayload(history.answer, rule, Boolean(job.simulated))
+        if (resolved.reply.length > MAX_MESSAGE_CHARS) throw new Error(`对外回复超过 ${MAX_MESSAGE_CHARS} 字，请到 Orca 原会话查看`)
+        commitJobSession(job, rule, history.chat)
         if (execOnly) job.execOnly = true
-        job.answer = history.answer
+        job.answer = resolved.reply
+        if (resolved.internalNotes) job.internalNotes = resolved.internalNotes
+        else delete job.internalNotes
         job.status = 'review'
         delete job.error
         delete job.errorStage
         delete job.autoHeld
-        if (history.manual) {
+        delete job.skipReason
+        if (noReply.kind === 'leaked') {
+          if (history.manual) job.manualInterjection = true
+          job.reviewNote = noReply.reason
+        } else if (resolved.interceptedReason) {
+          if (history.manual) job.manualInterjection = true
+          job.reviewNote = resolved.interceptedReason
+        } else if (history.manual) {
           job.manualInterjection = true
           job.reviewNote = '检测到该会话中有人工插话，已转为待审核，不会自动发送。'
         }
-        ensureManualReviewNote(job, config.rules.find(item => item.id === job.ruleId))
-        notice = job.simulated
-          ? '已从 Orca 原会话同步到 Bot 回复；请核对，不会发送到钉钉。'
-          : '已从 Orca 原会话同步到 Bot 回复，请审核后发送。'
+        ensureManualReviewNote(job, rule)
+        notice = (noReply.kind === 'leaked' || resolved.interceptedReason)
+          ? '已从 Orca 原会话同步到 Bot 回复（含内部标记），请审核或忽略。'
+          : job.simulated
+            ? '已从 Orca 原会话同步到 Bot 回复；请核对，不会发送到钉钉。'
+            : '已从 Orca 原会话同步到 Bot 回复，请审核后发送。'
       }
     } else {
       notice = '原会话暂未找到该任务的完整回复；Bot 可能仍在处理，或记录已超出读取窗口。'
@@ -2834,6 +3252,221 @@ export default async function activate(orca: OrcaWorkerApi) {
       await halt('插件存储写入失败，已停止监听。', { preserveErrors: true })
       return snapshot()
     }
+    post()
+    return snapshot()
+  })
+
+  orca.panels.handle('bridge.sendCorrectionReply', async ({ id, answer }) => {
+    const job = jobs.find(item => item.id === id)
+    if (!job) throw new Error('任务不存在或已被清理')
+    if (job.simulated || job.execOnly || job.status !== 'sent') {
+      throw new Error('只能在原回复已送达后补发更正回复')
+    }
+    if (typeof answer !== 'string' || !answer.trim() || answer.length > MAX_MESSAGE_CHARS) {
+      throw new Error(`更正回复为空或超过 ${MAX_MESSAGE_CHARS} 字，请编辑后发送`)
+    }
+    if (containsNoReplyMarker(answer) || containsInternalMarker(answer)) {
+      throw new Error('更正回复包含内部标记，禁止发送；请删除标记后再发送')
+    }
+    const nextSeq = (job.correctionSeq ?? 0) + 1
+    const correctionIdempotencyKey = createHash('sha256')
+      .update(`${job.id}:correction:${nextSeq}`)
+      .digest('hex')
+    const { confirmed, sentMessageId, sendError } = await deliverDingtalkReply(job, answer, idleSignal(), {
+      idempotencyKey: correctionIdempotencyKey
+    })
+    if (confirmed) {
+      job.correctionSeq = nextSeq
+      job.correctionStatus = 'sent'
+      job.correctionAnswer = answer
+      if (sentMessageId) job.correctionReplyMessageId = sentMessageId.slice(0, 256)
+      delete job.correctionError
+      delete job.correctionNote
+      if (ruleForJobTopic(job)) updateTopicSessionReply(job, sentMessageId, answer)
+      archiveJob(job)
+      notice = '更正回复已发给原监控人。'
+    } else {
+      job.correctionStatus = 'failed'
+      job.correctionAnswer = answer
+      job.correctionError = describeJobError(sendError ?? new Error('未收到送达确认回执'), 'send')
+      notice = '更正回复发送结果待确认，请核对原钉钉会话后决定是否重试。'
+    }
+    await persist().catch(() => {
+      notice = '更正回复结果未能写入插件存储；请检查存储空间。'
+    })
+    post()
+    return snapshot()
+  })
+
+  orca.panels.handle('bridge.handoffFix', async ({ id, note }) => {
+    const job = jobs.find(item => item.id === id)
+    if (!job) throw new Error('任务不存在或已被清理')
+    if (job.simulated || job.execOnly) throw new Error('模拟或仅执行任务不支持转交 Bug 修复')
+    if (!['review', 'sent'].includes(job.status)) throw new Error('只能在排查出结果或回复后转交 Bug 修复')
+    if (job.fixStatus === 'working') throw new Error('该任务已在 Bug 修复处理中')
+    if (job.fixStatus === 'ready' || job.fixStatus === 'sent') throw new Error('该任务已有修复结果，请直接处理复测通知')
+    const activeFix = jobs.find(item => item.id !== job.id && item.fixStatus === 'working')
+    if (activeFix) {
+      const label = activeFix.issueKeys?.join('、') || activeFix.question.slice(0, 40)
+      throw new Error(`当前已有修复任务正在处理中（${label}），为避免并发修改业务仓库冲突，请等待其完成或取消后再转交`)
+    }
+    let refreshWarning = ''
+    if (job.sessionChat && job.requestId) {
+      try {
+        const history = await readJobHistory(job)
+        if (history?.state === 'working') {
+          throw new Error('原排查会话仍在回复中，请等待其完成后再转交 Bug 修复')
+        }
+        if (history?.answer) {
+          if (job.status === 'sent') {
+            applySyncedAnswerToSentJob(job, history.answer)
+          } else {
+            const noReply = parseNoReplyDirective(history.answer)
+            if (noReply.kind !== 'skip') {
+              const envelope = parseReplyEnvelope(history.answer)
+              job.syncedNotes = envelope.kind === 'structured'
+                ? (envelope.internal || envelope.reply)
+                : history.answer.trim()
+              job.syncedAt = new Date().toISOString()
+              mergeJobIssueKeys(job)
+            }
+          }
+        }
+      } catch (error: any) {
+        if (error instanceof Error && error.message.includes('仍在回复中')) throw error
+        refreshWarning = '（未能刷新原排查会话，已使用现有记录转交）'
+      }
+    }
+    const chatTitle = buildFixChatTitle(job)
+    const prompt = buildFixHandoffPrompt(job, typeof note === 'string' ? note : '')
+    const receipt = await runJson(config.orcaPath, [
+      'orchestration', 'send',
+      '--to', `bot:${BUG_BOT_NAME}`,
+      '--from', BRIDGE_SENDER,
+      '--chat', 'new',
+      '--type', 'handoff',
+      '--subject', chatTitle,
+      '--body-file', '-',
+      '--environment', 'local',
+      '--full',
+      '--json'
+    ], prompt, idleSignal())
+    const requestId = receipt?.message?.id
+    const chat = receipt?.message?.to_handle?.replace(/^orca_session_id:/, '')
+    if (!requestId || !chat || chat === 'new') throw new Error('转交 Bug 修复 Bot 时 Orca 回执不完整')
+    try {
+      await cli(['chat', 'rename', '--session', chat, '--name', chatTitle], '', idleSignal(), { timeoutMs: 8000 })
+    } catch {
+      // Older Orca hosts cannot rename chats; keep the handoff running with the readable --subject.
+    }
+    job.fixStatus = 'working'
+    job.fixSessionChat = chat
+    job.fixRequestId = requestId
+    job.fixStartedAt = new Date().toISOString()
+    delete job.fixError
+    delete job.fixAnswer
+    delete job.fixInternal
+    delete job.fixReplyMessageId
+    notice = `已转交「${BUG_BOT_NAME}」处理，后台将持续跟踪修复结果。${refreshWarning}`
+    try {
+      await persist()
+    } catch {
+      await halt('插件存储写入失败，已停止监听。', { preserveErrors: true })
+      return snapshot()
+    }
+    post()
+    startFixPoll(job)
+    return snapshot()
+  })
+
+  orca.panels.handle('bridge.dismissFix', async ({ id }) => {
+    const job = jobs.find(item => item.id === id)
+    if (!job) throw new Error('任务不存在或已被清理')
+    if (job.fixStatus === 'working') throw new Error('修复正在进行中，如需终止请先取消跟踪')
+    job.fixStatus = 'dismissed'
+    delete job.fixError
+    archiveJob(job)
+    notice = '已标记为无需修复。'
+    await persist()
+    post()
+    return snapshot()
+  })
+
+  orca.panels.handle('bridge.cancelFix', async ({ id }) => {
+    const job = jobs.find(item => item.id === id)
+    if (!job) throw new Error('任务不存在或已被清理')
+    if (job.fixStatus !== 'working') throw new Error('当前不在修复跟踪中')
+    fixControllers.get(job.id)?.abort()
+    fixControllers.delete(job.id)
+    job.fixStatus = 'failed'
+    job.fixError = '已手动取消修复进度跟踪；可查看 Orca 修复会话或点重新转交。'
+    notice = '已停止跟踪该修复任务。'
+    await persist()
+    post()
+    return snapshot()
+  })
+
+  orca.panels.handle('bridge.syncFix', async ({ id }) => {
+    const job = jobs.find(item => item.id === id)
+    if (!job) throw new Error('任务不存在或已被清理')
+    if (!job.fixSessionChat || !job.fixRequestId) throw new Error('该任务尚未转交 Bug 修复')
+    const history = await readFixHistory(job)
+    if (!history) throw new Error('无法读取 Bug 修复会话记录')
+    if (history.failure) {
+      fixControllers.get(job.id)?.abort()
+      fixControllers.delete(job.id)
+      job.fixStatus = 'failed'
+      job.fixError = `Bug 修复 Bot 处理失败：${history.failure}`
+      notice = `已同步修复失败状态：${job.fixError}`
+    } else if (history.answer) {
+      fixControllers.get(job.id)?.abort()
+      fixControllers.delete(job.id)
+      applyFixAnswer(job, history.answer)
+      notice = '已同步 Bug 修复回执，请确认后发送复测通知。'
+    } else {
+      notice = 'Bug 修复 Bot 仍在处理中，暂未取得最终回执。'
+    }
+    await persist()
+    post()
+    return snapshot()
+  })
+
+  orca.panels.handle('bridge.sendFixReply', async ({ id, answer }) => {
+    const job = jobs.find(item => item.id === id)
+    if (!job) throw new Error('任务不存在或已被清理')
+    if (job.simulated) throw new Error('模拟任务不能发送到钉钉')
+    if (!['ready', 'failed'].includes(job.fixStatus || '') && !job.fixAnswer) {
+      throw new Error('当前没有可发送的修复回执')
+    }
+    if (typeof answer !== 'string' || !answer.trim() || answer.length > MAX_MESSAGE_CHARS) {
+      throw new Error(`复测通知为空或超过 ${MAX_MESSAGE_CHARS} 字，请编辑后发送`)
+    }
+    if (containsNoReplyMarker(answer) || containsInternalMarker(answer)) {
+      throw new Error('复测通知包含内部标记，禁止发送；请删除标记后再发送')
+    }
+    const fixIdempotencyKey = createHash('sha256')
+      .update(`${job.id}:fix:${job.fixStartedAt || '1'}`)
+      .digest('hex')
+    const { confirmed, sentMessageId, sendError } = await deliverDingtalkReply(job, answer, idleSignal(), {
+      idempotencyKey: fixIdempotencyKey
+    })
+    if (confirmed) {
+      job.fixAnswer = answer
+      job.fixStatus = 'sent'
+      if (sentMessageId) job.fixReplyMessageId = sentMessageId.slice(0, 256)
+      delete job.fixError
+      if (ruleForJobTopic(job)) updateTopicSessionReply(job, sentMessageId, answer)
+      archiveJob(job)
+      notice = '修复完成通知已发回原监控人。'
+    } else {
+      job.fixAnswer = answer
+      job.fixStatus = 'failed'
+      job.fixError = describeJobError(sendError ?? new Error('未收到送达确认回执'), 'send')
+      notice = '复测通知发送结果待确认，请核对原钉钉会话后决定是否重试。'
+    }
+    await persist().catch(() => {
+      notice = '复测通知结果未能写入插件存储；请检查存储空间。'
+    })
     post()
     return snapshot()
   })
@@ -2948,6 +3581,9 @@ export default async function activate(orca: OrcaWorkerApi) {
     void rebuildListenersAfterWake().catch(() => {})
   }, SLEEP_WAKE_TICK_MS)
   ;(wakeTimer as any).unref?.()
+  for (const job of jobs) {
+    if (job.fixStatus === 'working') startFixPoll(job)
+  }
   if (config.autoStart && config.profile && config.rules.some(rule => rule.enabled)) {
     queueMicrotask(() => {
       if (deactivated || running || starting) return

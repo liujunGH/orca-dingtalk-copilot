@@ -19,7 +19,7 @@ const STATE_KEY = 'state.v2'
 const LEGACY_RUNTIME_KEY = 'runtime'
 const JOB_PREFIX = 'job.'
 const SEEN_PREFIX = 'seen.'
-const TERMINAL_STATUSES = new Set(['sent', 'rejected', 'simulated', 'cancelled', 'executed'])
+const TERMINAL_STATUSES = new Set(['sent', 'rejected', 'simulated', 'cancelled', 'executed', 'skipped'])
 const STORED_JOB_ID = /^[A-Za-z0-9_-]{1,128}$/
 
 export function jsonBytes(value) {
@@ -67,9 +67,31 @@ export function archiveJob(job) {
   if (!isTerminal(job)) return job
   const question = truncateJsonBytes(job.question ?? '', STORAGE_LIMITS.historyFieldJsonBytes)
   const answer = truncateJsonBytes(job.answer ?? '', STORAGE_LIMITS.historyFieldJsonBytes)
-  if (question !== job.question || answer !== job.answer) {
+  const internalNotes = typeof job.internalNotes === 'string'
+    ? truncateJsonBytes(job.internalNotes, STORAGE_LIMITS.historyFieldJsonBytes)
+    : undefined
+  const fixAnswer = typeof job.fixAnswer === 'string'
+    ? truncateJsonBytes(job.fixAnswer, STORAGE_LIMITS.historyFieldJsonBytes)
+    : undefined
+  const fixInternal = typeof job.fixInternal === 'string'
+    ? truncateJsonBytes(job.fixInternal, STORAGE_LIMITS.historyFieldJsonBytes)
+    : undefined
+  const syncedNotes = typeof job.syncedNotes === 'string'
+    ? truncateJsonBytes(job.syncedNotes, STORAGE_LIMITS.historyFieldJsonBytes)
+    : undefined
+  const correctionAnswer = typeof job.correctionAnswer === 'string'
+    ? truncateJsonBytes(job.correctionAnswer, STORAGE_LIMITS.historyFieldJsonBytes)
+    : undefined
+  if (question !== job.question || answer !== job.answer ||
+      internalNotes !== job.internalNotes || fixAnswer !== job.fixAnswer || fixInternal !== job.fixInternal ||
+      syncedNotes !== job.syncedNotes || correctionAnswer !== job.correctionAnswer) {
     job.question = question
     job.answer = answer
+    if (internalNotes !== undefined) job.internalNotes = internalNotes
+    if (fixAnswer !== undefined) job.fixAnswer = fixAnswer
+    if (fixInternal !== undefined) job.fixInternal = fixInternal
+    if (syncedNotes !== undefined) job.syncedNotes = syncedNotes
+    if (correctionAnswer !== undefined) job.correctionAnswer = correctionAnswer
     job.historyTrimmed = true
   }
   return job
@@ -228,6 +250,7 @@ function validStoredJob(job, expectedId) {
     (job.sessionChat === undefined || typeof job.sessionChat === 'string') &&
     (job.requestId === undefined || typeof job.requestId === 'string') &&
     (job.reviewNote === undefined || typeof job.reviewNote === 'string') &&
+    (job.skipReason === undefined || typeof job.skipReason === 'string') &&
     (job.manualInterjection === undefined || typeof job.manualInterjection === 'boolean') &&
     (job.manualTrigger === undefined || typeof job.manualTrigger === 'boolean') &&
     optionalStringArray(job, 'sourceMessageIds') &&
@@ -240,7 +263,24 @@ function validStoredJob(job, expectedId) {
     (job.mediaRefs === undefined || isMediaRefArray(job.mediaRefs)) &&
     (job.auto === undefined || typeof job.auto === 'boolean') &&
     (job.execOnly === undefined || typeof job.execOnly === 'boolean') &&
-    (job.autoHeld === undefined || ['cooldown', 'daily-limit'].includes(job.autoHeld))
+    (job.autoHeld === undefined || ['cooldown', 'daily-limit'].includes(job.autoHeld)) &&
+    (job.internalNotes === undefined || typeof job.internalNotes === 'string') &&
+    (job.syncedNotes === undefined || typeof job.syncedNotes === 'string') &&
+    (job.syncedAt === undefined || typeof job.syncedAt === 'string') &&
+    (job.correctionStatus === undefined || ['draft', 'sent', 'failed'].includes(job.correctionStatus)) &&
+    (job.correctionAnswer === undefined || typeof job.correctionAnswer === 'string') &&
+    (job.correctionNote === undefined || typeof job.correctionNote === 'string') &&
+    (job.correctionError === undefined || typeof job.correctionError === 'string') &&
+    (job.correctionReplyMessageId === undefined || typeof job.correctionReplyMessageId === 'string') &&
+    (job.correctionSeq === undefined || (Number.isInteger(job.correctionSeq) && job.correctionSeq >= 0)) &&
+    (job.fixStatus === undefined || ['none', 'dismissed', 'working', 'ready', 'sent', 'failed'].includes(job.fixStatus)) &&
+    (job.fixSessionChat === undefined || typeof job.fixSessionChat === 'string') &&
+    (job.fixRequestId === undefined || typeof job.fixRequestId === 'string') &&
+    (job.fixAnswer === undefined || typeof job.fixAnswer === 'string') &&
+    (job.fixInternal === undefined || typeof job.fixInternal === 'string') &&
+    (job.fixError === undefined || typeof job.fixError === 'string') &&
+    (job.fixReplyMessageId === undefined || typeof job.fixReplyMessageId === 'string') &&
+    (job.fixStartedAt === undefined || typeof job.fixStartedAt === 'string')
 }
 
 function normalizeLegacyJob(job) {
@@ -271,6 +311,7 @@ function normalizeLegacyJob(job) {
     ...(typeof job.sessionChat === 'string' && job.sessionChat ? { sessionChat: job.sessionChat } : {}),
     ...(typeof job.requestId === 'string' && job.requestId ? { requestId: job.requestId } : {}),
     ...(typeof job.reviewNote === 'string' && job.reviewNote ? { reviewNote: job.reviewNote } : {}),
+    ...(typeof job.skipReason === 'string' && job.skipReason ? { skipReason: job.skipReason } : {}),
     ...(job.manualInterjection === true ? { manualInterjection: true } : {}),
     ...(job.manualTrigger === true ? { manualTrigger: true } : {}),
     ...(isStringArray(job.sourceMessageIds) ? { sourceMessageIds: job.sourceMessageIds.filter(value => typeof value === 'string') } : {}),
@@ -280,7 +321,24 @@ function normalizeLegacyJob(job) {
     ...(typeof job.replyMessageId === 'string' && job.replyMessageId ? { replyMessageId: job.replyMessageId } : {}),
     ...(isStringArray(job.mediaFiles) ? { mediaFiles: job.mediaFiles } : {}),
     ...(isStringArray(job.mediaErrors) ? { mediaErrors: job.mediaErrors } : {}),
-    ...(isMediaRefArray(job.mediaRefs) ? { mediaRefs: job.mediaRefs } : {})
+    ...(isMediaRefArray(job.mediaRefs) ? { mediaRefs: job.mediaRefs } : {}),
+    ...(typeof job.internalNotes === 'string' && job.internalNotes ? { internalNotes: job.internalNotes } : {}),
+    ...(typeof job.syncedNotes === 'string' && job.syncedNotes ? { syncedNotes: job.syncedNotes } : {}),
+    ...(typeof job.syncedAt === 'string' && job.syncedAt ? { syncedAt: job.syncedAt } : {}),
+    ...(['draft', 'sent', 'failed'].includes(job.correctionStatus) ? { correctionStatus: job.correctionStatus } : {}),
+    ...(typeof job.correctionAnswer === 'string' && job.correctionAnswer ? { correctionAnswer: job.correctionAnswer } : {}),
+    ...(typeof job.correctionNote === 'string' && job.correctionNote ? { correctionNote: job.correctionNote } : {}),
+    ...(typeof job.correctionError === 'string' && job.correctionError ? { correctionError: job.correctionError } : {}),
+    ...(typeof job.correctionReplyMessageId === 'string' && job.correctionReplyMessageId ? { correctionReplyMessageId: job.correctionReplyMessageId } : {}),
+    ...(Number.isInteger(job.correctionSeq) && job.correctionSeq >= 0 ? { correctionSeq: job.correctionSeq } : {}),
+    ...(['none', 'dismissed', 'working', 'ready', 'sent', 'failed'].includes(job.fixStatus) ? { fixStatus: job.fixStatus } : {}),
+    ...(typeof job.fixSessionChat === 'string' && job.fixSessionChat ? { fixSessionChat: job.fixSessionChat } : {}),
+    ...(typeof job.fixRequestId === 'string' && job.fixRequestId ? { fixRequestId: job.fixRequestId } : {}),
+    ...(typeof job.fixAnswer === 'string' && job.fixAnswer ? { fixAnswer: job.fixAnswer } : {}),
+    ...(typeof job.fixInternal === 'string' && job.fixInternal ? { fixInternal: job.fixInternal } : {}),
+    ...(typeof job.fixError === 'string' && job.fixError ? { fixError: job.fixError } : {}),
+    ...(typeof job.fixReplyMessageId === 'string' && job.fixReplyMessageId ? { fixReplyMessageId: job.fixReplyMessageId } : {}),
+    ...(typeof job.fixStartedAt === 'string' && job.fixStartedAt ? { fixStartedAt: job.fixStartedAt } : {})
   })
 }
 

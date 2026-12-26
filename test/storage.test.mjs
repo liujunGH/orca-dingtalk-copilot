@@ -238,3 +238,97 @@ test('persists manualTrigger across reload and rejects invalid manualTrigger val
   const invalid = await createRuntimeRepository(storage).load()
   assert.equal(invalid.jobs.some(job => job.id === 'badmanual'), false)
 })
+
+test('persists skipped jobs with skipReason and rejects invalid skipReason', async () => {
+  const storage = memoryStorage()
+  await createRuntimeRepository(storage).save({
+    jobs: [makeJob('skipped1', { status: 'skipped', skipReason: '开发启动通知' })],
+    sessions: {},
+    seen: []
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.jobs.length, 1)
+  assert.equal(loaded.jobs[0].status, 'skipped')
+  assert.equal(loaded.jobs[0].skipReason, '开发启动通知')
+  await storage.set('job.badskip', {
+    ...makeJob('badskip'),
+    status: 'skipped',
+    skipReason: 42
+  })
+  const invalid = await createRuntimeRepository(storage).load()
+  assert.equal(invalid.jobs.some(job => job.id === 'badskip'), false)
+})
+
+test('persists internalNotes and fix workflow fields, truncates long fields, and rejects invalid fixStatus', async () => {
+  const storage = memoryStorage()
+  await createRuntimeRepository(storage).save({
+    jobs: [makeJob('fix1', {
+      status: 'sent',
+      internalNotes: '内部排查'.repeat(2000),
+      fixStatus: 'ready',
+      fixSessionChat: 'fix-chat-1',
+      fixRequestId: 'fix-req-1',
+      fixAnswer: '已修复并部署测试环境，麻烦复测下。',
+      fixInternal: '修改文件：src/a.ts',
+      fixReplyMessageId: 'fix-msg-1',
+      fixStartedAt: '2026-12-25T02:00:00.000Z'
+    })],
+    sessions: {},
+    seen: []
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.jobs.length, 1)
+  const job = loaded.jobs[0]
+  assert.equal(job.fixStatus, 'ready')
+  assert.equal(job.fixSessionChat, 'fix-chat-1')
+  assert.equal(job.fixRequestId, 'fix-req-1')
+  assert.equal(job.fixAnswer, '已修复并部署测试环境，麻烦复测下。')
+  assert.equal(job.fixInternal, '修改文件：src/a.ts')
+  assert.equal(job.fixReplyMessageId, 'fix-msg-1')
+  assert.equal(job.fixStartedAt, '2026-12-25T02:00:00.000Z')
+  assert.equal(job.historyTrimmed, true)
+  assert.ok(jsonBytes(job.internalNotes) <= STORAGE_LIMITS.historyFieldJsonBytes + 20)
+
+  await storage.set('job.badfix', {
+    ...makeJob('badfix'),
+    status: 'sent',
+    fixStatus: 'bogus-status'
+  })
+  const invalid = await createRuntimeRepository(storage).load()
+  assert.equal(invalid.jobs.some(item => item.id === 'badfix'), false)
+})
+
+test('persists syncedNotes and correction fields, truncates long values, and rejects invalid correctionStatus', async () => {
+  const storage = memoryStorage()
+  await createRuntimeRepository(storage).save({
+    jobs: [makeJob('corr1', {
+      status: 'sent',
+      syncedNotes: '最新结论'.repeat(2000),
+      syncedAt: '2026-12-25T05:00:00.000Z',
+      correctionStatus: 'sent',
+      correctionAnswer: '更正：实际已修复并部署，请复测。',
+      correctionReplyMessageId: 'corr-msg-1',
+      correctionSeq: 1
+    })],
+    sessions: {},
+    seen: []
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.jobs.length, 1)
+  const job = loaded.jobs[0]
+  assert.equal(job.correctionStatus, 'sent')
+  assert.equal(job.correctionAnswer, '更正：实际已修复并部署，请复测。')
+  assert.equal(job.correctionReplyMessageId, 'corr-msg-1')
+  assert.equal(job.correctionSeq, 1)
+  assert.equal(job.syncedAt, '2026-12-25T05:00:00.000Z')
+  assert.equal(job.historyTrimmed, true)
+  assert.ok(jsonBytes(job.syncedNotes) <= STORAGE_LIMITS.historyFieldJsonBytes + 20)
+
+  await storage.set('job.badcorr', {
+    ...makeJob('badcorr'),
+    status: 'sent',
+    correctionStatus: 'bad-status'
+  })
+  const invalid = await createRuntimeRepository(storage).load()
+  assert.equal(invalid.jobs.some(item => item.id === 'badcorr'), false)
+})

@@ -5,6 +5,8 @@ import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 
 export const AI_REPLY_PREFIX = '【AI助手回复，非本人】'
+export const MAX_AI_REPLY_PREFIX_CHARS = 64
+export const NO_REPLY_MARKER = '[[NO_REPLY]]'
 export const MAX_MESSAGE_CHARS = 16000
 export const MAX_REPLY_PROMPT_CHARS = 1000
 export const MAX_CONFIG_BYTES = 200000
@@ -16,6 +18,8 @@ export const MAX_LISTENER_SCOPES = 20
 export const MAX_LABELS = 1000
 export const MAX_DISCOVERY_OPTIONS = 500
 export const MAX_PREFIXES = 20
+export const MAX_EXCLUDE_WORDS = 20
+export const MAX_EXCLUDE_WORDS_CHARS = 512
 export const MAX_DIAGNOSTICS = 50
 export const MAX_DIAGNOSTIC_CONTENT_CHARS = MAX_MESSAGE_CHARS
 export const MAX_DIAGNOSTIC_PAYLOAD_BYTES = 128 * 1024
@@ -83,6 +87,8 @@ export const AUTH_EXPIRY_WARNING_DAYS = 3
 export const REJECTION_REASON_LABELS = {
   'ai-tag': 'AI 回复标记（防循环）',
   whitelist: '不在发送人白名单',
+  excluded: '命中排除词',
+  'no-reply': 'Bot 判定无需回复',
   prefix: '未匹配触发前缀/触发词',
   scope: '会话或发送人不在监听范围',
   type: '事件类型不匹配',
@@ -94,6 +100,125 @@ export const REJECTION_REASON_LABELS = {
   'queue-full': '待处理任务已满',
   cooldown: '自动回复冷却中，已转为待审核',
   'daily-limit': '已达每日自动发送上限，已转为待审核'
+}
+
+const NO_REPLY_ANYWHERE_RE = /\[\[\s*NO_REPLY\s*\]\]/i
+const NO_REPLY_LINE_RE = /^[>\s*_`]*\[\[\s*NO_REPLY\s*\]\][*_`]*\s*[:：\-—]?\s*(.*)$/i
+const NO_REPLY_REPORT_SECTION_RE = /【(?:结论|关联任务|问题归属|职责划分|已验证事实|疑似根因|缺少的证据|建议下一步)】/
+const INTERNAL_MARKER_ANYWHERE_RE = /\[\[\s*(?:NO_REPLY|\/?REPLY|\/?FIX_REPLY)\s*\]\]/i
+
+export function containsNoReplyMarker(text) {
+  return typeof text === 'string' && NO_REPLY_ANYWHERE_RE.test(text)
+}
+
+export function containsInternalMarker(text) {
+  return typeof text === 'string' && INTERNAL_MARKER_ANYWHERE_RE.test(text)
+}
+
+function parseTagEnvelope(text, startTag, endTag, label) {
+  if (typeof text !== 'string') {
+    return { kind: 'plain', reply: '', internal: '', reason: '' }
+  }
+  const startRe = new RegExp(`\\[\\[\\s*${startTag}\\s*\\]\\]`, 'gi')
+  const endRe = new RegExp(`\\[\\[\\s*\\/${endTag}\\s*\\]\\]`, 'gi')
+  const startMatches = [...text.matchAll(startRe)]
+  const endMatches = [...text.matchAll(endRe)]
+  if (!startMatches.length && !endMatches.length) {
+    if (containsInternalMarker(text)) {
+      return {
+        kind: 'malformed',
+        reply: text,
+        internal: '',
+        reason: `检测到回复中包含内部标记，已拦截自动发送；请人工检查并清理标记后发送。`
+      }
+    }
+    return { kind: 'plain', reply: text.trim(), internal: '', reason: '' }
+  }
+  if (startMatches.length !== 1 || endMatches.length !== 1) {
+    return {
+      kind: 'malformed',
+      reply: text,
+      internal: '',
+      reason: `检测到回复中的 [[${label}]] 标记不配对或重复，已拦截自动发送；请人工审核并清理标记后发送。`
+    }
+  }
+  const startMatch = startMatches[0]
+  const endMatch = endMatches[0]
+  const startIdx = startMatch.index
+  const startEndIdx = startIdx + startMatch[0].length
+  const endIdx = endMatch.index
+  const endFinishIdx = endIdx + endMatch[0].length
+  if (endIdx < startEndIdx) {
+    return {
+      kind: 'malformed',
+      reply: text,
+      internal: '',
+      reason: `检测到回复中的 [[${label}]] 标记顺序异常，已拦截自动发送；请人工审核并清理标记后发送。`
+    }
+  }
+  const reply = text.slice(startEndIdx, endIdx).trim()
+  const before = text.slice(0, startIdx).trim()
+  const after = text.slice(endFinishIdx).trim()
+  const internal = [before, after].filter(Boolean).join('\n\n').trim()
+  if (!reply) {
+    return {
+      kind: 'malformed',
+      reply: text,
+      internal: '',
+      reason: `检测到 [[${label}]] 对外回复段为空，已拦截自动发送；请人工审核或补充回复后发送。`
+    }
+  }
+  if (containsInternalMarker(reply) || containsInternalMarker(internal)) {
+    return {
+      kind: 'malformed',
+      reply: text,
+      internal: '',
+      reason: `检测到回复中残留内部标记，已拦截自动发送；发送前请清理所有 [[...]] 标记。`
+    }
+  }
+  return { kind: 'structured', reply, internal, reason: '' }
+}
+
+export function parseReplyEnvelope(text) {
+  return parseTagEnvelope(text, 'REPLY', 'REPLY', 'REPLY')
+}
+
+export function parseFixReplyEnvelope(text) {
+  return parseTagEnvelope(text, 'FIX_REPLY', 'FIX_REPLY', 'FIX_REPLY')
+}
+
+export function parseNoReplyDirective(answer) {
+  if (typeof answer !== 'string' || !containsNoReplyMarker(answer)) {
+    return { kind: 'none', reason: '' }
+  }
+  const lines = answer.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  if (!lines.length) return { kind: 'none', reason: '' }
+  const firstMatch = lines[0].match(NO_REPLY_LINE_RE)
+  if (!firstMatch) {
+    return {
+      kind: 'leaked',
+      reason: '检测到回复正文中包含 [[NO_REPLY]] 内部标记，已拦截自动发送；发送前请删除该标记，或直接忽略此任务。'
+    }
+  }
+  const firstReason = (firstMatch[1] || '').replace(/^[:：\-—\s]+/, '').trim()
+  const restLines = lines.slice(1)
+  if (restLines.length > 2 ||
+      restLines.some(line => NO_REPLY_ANYWHERE_RE.test(line) || NO_REPLY_REPORT_SECTION_RE.test(line)) ||
+      NO_REPLY_ANYWHERE_RE.test(firstReason) ||
+      NO_REPLY_REPORT_SECTION_RE.test(firstReason)) {
+    return {
+      kind: 'leaked',
+      reason: '检测到回复包含 [[NO_REPLY]] 标记但附带正文内容，已拦截自动发送；请人工审核（发送前需删除该标记）或忽略此任务。'
+    }
+  }
+  const combined = [firstReason, ...restLines].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
+  if (combined.length > 200) {
+    return {
+      kind: 'leaked',
+      reason: '检测到回复包含 [[NO_REPLY]] 标记但附带较长正文，已拦截自动发送；请人工审核（发送前需删除该标记）或忽略此任务。'
+    }
+  }
+  return { kind: 'skip', reason: combined || 'Bot 判定无需回复' }
 }
 
 export function reconnectDelayMs(failures) {
@@ -121,10 +246,73 @@ export function parsePrefixes(value) {
   return output
 }
 
+export function parseExcludeWords(value) {
+  if (typeof value !== 'string') return []
+  const seen = new Set()
+  const output = []
+  // Preserve "、" inside a single phrase (e.g. "测试用例已上传、可开始开发").
+  for (const part of value.split(/[,，;；]+/)) {
+    const word = part.trim()
+    if (!word) continue
+    const key = word.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    output.push(word)
+  }
+  return output
+}
+
+export function findExcludedWord(rule, content) {
+  if (typeof content !== 'string') return ''
+  const excludes = parseExcludeWords(rule?.excludeWords)
+  if (!excludes.length) return ''
+  const clean = content.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+  if (!clean) return ''
+  const masked = maskMessageNoise(clean)
+  const ordered = [...excludes].sort((a, b) => b.length - a.length)
+  let remainder = masked
+  let matchedWord = ''
+  for (const word of ordered) {
+    let index = findTriggerIndex(remainder, word)
+    while (index >= 0) {
+      if (!matchedWord) matchedWord = word
+      remainder = `${remainder.slice(0, index)} ${remainder.slice(index + word.length)}`
+      index = findTriggerIndex(remainder, word)
+    }
+  }
+  if (!matchedWord) return ''
+  // Only suppress messages that consist solely of notification phrases plus
+  // links/issue keys/punctuation. Mixed messages keep flowing to normal matching.
+  const significant = remainder
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\b[A-Z][A-Z0-9]+-\d+\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+  return significant ? '' : matchedWord
+}
+
 export const defaults = {
   profile: '', dwsPath: 'dws', orcaPath: 'orca', timeoutSeconds: 600, rules: [],
   notifyReview: true, notifyAlerts: true, autoStart: false,
-  autoCooldownSeconds: 0, autoDailyLimit: 0, autoAckReaction: true
+  autoCooldownSeconds: 0, autoDailyLimit: 0, autoAckReaction: true,
+  aiReplyPrefix: AI_REPLY_PREFIX
+}
+
+export function resolveAiReplyPrefix(config) {
+  return typeof config?.aiReplyPrefix === 'string' ? config.aiReplyPrefix.trim() : AI_REPLY_PREFIX
+}
+
+export function formatAiReply(answer, prefix = AI_REPLY_PREFIX) {
+  const cleanPrefix = typeof prefix === 'string' ? prefix.trim() : ''
+  return cleanPrefix ? `${cleanPrefix}\n${answer}` : answer
+}
+
+export function isAiReplyContent(content, prefix = AI_REPLY_PREFIX) {
+  if (typeof content !== 'string') return false
+  const trimmed = content.trimStart()
+  if (!trimmed) return false
+  if (trimmed.startsWith(AI_REPLY_PREFIX)) return true
+  const custom = typeof prefix === 'string' ? prefix.trim() : ''
+  return Boolean(custom && trimmed.startsWith(custom))
 }
 
 export function parseIdList(value, maxItems = MAX_TARGETS) {
@@ -170,6 +358,7 @@ export function migrateLegacyConfig(input) {
       return {
         ...rule,
         kind,
+        excludeWords: typeof rule.excludeWords === 'string' ? rule.excludeWords : '',
         sessionMode: rule.sessionMode ?? 'continuous',
         matchMode: rule.matchMode ?? 'prefix',
         replyPrompt: typeof rule.replyPrompt === 'string' ? rule.replyPrompt : '',
@@ -262,6 +451,14 @@ function normalizedRule(rule) {
   }
   const sessionMode = rule.sessionMode ?? 'continuous'
   const matchMode = rule.matchMode ?? 'prefix'
+  const excludeWords = rule.excludeWords ?? ''
+  if (typeof excludeWords !== 'string' || excludeWords.length > MAX_EXCLUDE_WORDS_CHARS || /[\0\r\n]/.test(excludeWords)) {
+    throw new Error(`排除词格式错误或过长（最多 ${MAX_EXCLUDE_WORDS_CHARS} 字）`)
+  }
+  const parsedExcludes = parseExcludeWords(excludeWords)
+  if (parsedExcludes.length > MAX_EXCLUDE_WORDS) {
+    throw new Error(`排除词不能超过 ${MAX_EXCLUDE_WORDS} 个`)
+  }
   const replyPrompt = rule.replyPrompt ?? ''
   if (typeof replyPrompt !== 'string' || replyPrompt.length > MAX_REPLY_PROMPT_CHARS || /\0/.test(replyPrompt)) {
     throw new Error(`回复要求不能超过 ${MAX_REPLY_PROMPT_CHARS} 字且不能含非法字符`)
@@ -311,7 +508,7 @@ function normalizedRule(rule) {
   }
   return {
     id: rule.id, name: rule.name, enabled: rule.enabled, kind: rule.kind,
-    targets, bot: rule.bot, prefix: rule.prefix,
+    targets, bot: rule.bot, prefix: rule.prefix, excludeWords,
     allowedSenders: allowedSenders.join(','), mode: rule.mode,
     sessionMode, matchMode, replyPrompt, targetChatId, expiresAt
   }
@@ -354,6 +551,14 @@ export function validateConfig(input) {
   if (!Number.isInteger(config.autoDailyLimit) || config.autoDailyLimit < 0 || config.autoDailyLimit > AUTO_DAILY_LIMIT_MAX) {
     throw new Error(`每日自动发送上限需为 0–${AUTO_DAILY_LIMIT_MAX} 的整数`)
   }
+  const rawAiPrefix = config.aiReplyPrefix === undefined ? AI_REPLY_PREFIX : config.aiReplyPrefix
+  if (typeof rawAiPrefix !== 'string' || /[\0\r\n]/.test(rawAiPrefix)) {
+    throw new Error('配置字段错误：aiReplyPrefix')
+  }
+  const aiReplyPrefix = rawAiPrefix.trim()
+  if (aiReplyPrefix.length > MAX_AI_REPLY_PREFIX_CHARS) {
+    throw new Error(`AI 回复前缀不能超过 ${MAX_AI_REPLY_PREFIX_CHARS} 字`)
+  }
   if (!Array.isArray(config.rules) || config.rules.length > MAX_RULES) throw new Error(`最多 ${MAX_RULES} 条规则`)
   const rules = config.rules.map(normalizedRule)
   const labels = normalizeLabels(config.labels)
@@ -381,6 +586,7 @@ export function validateConfig(input) {
     autoCooldownSeconds: config.autoCooldownSeconds,
     autoDailyLimit: config.autoDailyLimit,
     autoAckReaction: config.autoAckReaction,
+    aiReplyPrefix,
     rules,
     labels
   }
@@ -635,13 +841,14 @@ export function diagnoseUnmatchedEvent(rules, event) {
   }
   const results = enabled.map(rule => ({ rule, result: evaluateEvent(rule, event) }))
   const pick = reason => results.find(item => item.result?.reason === reason)
-  for (const reason of ['whitelist', 'prefix', 'ai-tag', 'scope']) {
+  for (const reason of ['excluded', 'whitelist', 'prefix', 'ai-tag', 'scope']) {
     const hit = pick(reason)
     if (hit) {
       const label = REJECTION_REASON_LABELS[reason]
+      const detail = reason === 'excluded' && hit.result?.excludedWord ? `：${hit.result.excludedWord}` : ''
       const name = hit.rule.name ? `（${hit.rule.name}）` : ''
       return {
-        reason: `${label}${name}`,
+        reason: `${label}${detail}${name}`,
         ...(hit.rule.name ? { ruleName: hit.rule.name } : {}),
         ...(hit.rule.id ? { ruleId: hit.rule.id } : {})
       }
@@ -880,7 +1087,7 @@ export function matchContent(rule, content) {
   return { matched: true, question: prefixResult.question, bare: prefixResult.bare }
 }
 
-export function evaluateEvent(rule, event) {
+export function evaluateEvent(rule, event, options = {}) {
   if (!rule?.enabled) return { accepted: null, matched: false, reason: 'disabled' }
   event = normalizeEvent(event)
   if (!event) return { accepted: null, matched: false, reason: 'invalid' }
@@ -888,8 +1095,9 @@ export function evaluateEvent(rule, event) {
     if (typeof event[field] !== 'string' || !event[field].trim()) return { accepted: null, matched: false, reason: 'invalid' }
   }
   const aiFlag = event.messageAiSendFlag
+  const aiReplyPrefix = options?.aiReplyPrefix !== undefined ? options.aiReplyPrefix : AI_REPLY_PREFIX
   if (aiFlag === true || ['dws', 'true', '1'].includes(String(aiFlag ?? '').toLowerCase()) ||
-      event.content.trimStart().startsWith(AI_REPLY_PREFIX)) {
+      isAiReplyContent(event.content, aiReplyPrefix)) {
     return { accepted: null, matched: false, reason: 'ai-tag' }
   }
   const types = {
@@ -919,6 +1127,8 @@ export function evaluateEvent(rule, event) {
       return { accepted: null, matched: false, reason: 'whitelist' }
     }
   }
+  const excludedWord = findExcludedWord(rule, event.content)
+  if (excludedWord) return { accepted: null, matched: false, reason: 'excluded', excludedWord }
   const match = matchContent(rule, event.content)
   return match.matched
     ? { accepted: match.question, matched: true, bare: match.bare, reason: null }
@@ -929,15 +1139,16 @@ export function acceptEvent(rule, event) {
   return evaluateEvent(rule, event).accepted
 }
 
-export function eventSafetyReason(input) {
+export function eventSafetyReason(input, options = {}) {
   const event = normalizeEvent(input)
   if (!event) return 'invalid'
   for (const field of ['message_id', 'conversation_id', 'sender_open_dingtalk_id', 'content']) {
     if (typeof event[field] !== 'string' || !event[field].trim()) return 'invalid'
   }
   const aiFlag = event.messageAiSendFlag
+  const aiReplyPrefix = options?.aiReplyPrefix !== undefined ? options.aiReplyPrefix : AI_REPLY_PREFIX
   if (aiFlag === true || ['dws', 'true', '1'].includes(String(aiFlag ?? '').toLowerCase()) ||
-      event.content.trimStart().startsWith(AI_REPLY_PREFIX)) {
+      isAiReplyContent(event.content, aiReplyPrefix)) {
     return 'ai-tag'
   }
   return null
@@ -995,6 +1206,7 @@ export function buildSimulationEvent(rule, content) {
   const body = rule.matchMode === 'regex'
     ? trimmed
     : (() => {
+        if (findExcludedWord(rule, trimmed)) return trimmed
         const trigger = parsePrefixes(rule.prefix)[0] ?? ''
         return trigger && !matchContent(rule, trimmed).matched ? `${trigger} ${trimmed}` : trimmed
       })()
@@ -1007,7 +1219,11 @@ export function buildSimulationEvent(rule, content) {
     content: body,
     simulated: true
   }
-  if (!evaluateEvent(rule, event).matched) {
+  const evalResult = evaluateEvent(rule, event)
+  if (!evalResult.matched) {
+    if (evalResult.reason === 'excluded') {
+      throw new Error('模拟消息命中了排除词，已被规则过滤，不会交给 Bot')
+    }
     throw new Error(rule.matchMode === 'regex' ? '模拟消息未命中正则触发条件，请修改测试内容' : '模拟消息不满足规则，请检查触发词和白名单')
   }
   return event
@@ -1119,7 +1335,7 @@ export function isDuplicateResend(candidate, existingJobs, rule, now = Date.now(
         job.sender !== candidate.sender) continue
     const active = job.status === 'queued' || job.status === 'working'
     let recent = false
-    if (!active && (job.status === 'review' || job.status === 'sent' || job.status === 'executed')) {
+    if (!active && (job.status === 'review' || job.status === 'sent' || job.status === 'executed' || job.status === 'skipped')) {
       const created = Date.parse(job.createdAt)
       if (Number.isFinite(created) && now - created >= 0 && now - created <= windowMs) recent = true
     }
@@ -1228,6 +1444,75 @@ export function buildJobChatTitle(job, rule, conversationName = '') {
   return `${head}：${clipTitleChars(topic, Math.min(32, remain))}`
 }
 
+function stripIssueKeysFromSummary(text, keys) {
+  let out = String(text ?? '')
+  for (const key of keys) {
+    out = out.replace(new RegExp(`\\b${key}\\b`, 'gi'), ' ')
+  }
+  return collapseTitleText(out).replace(/^[\s:：,，.。!！?？~～、|*#>_-]+/, '')
+}
+
+function summarizeFixAnswerOrNotes(job) {
+  const notes = typeof job?.internalNotes === 'string' ? job.internalNotes : ''
+  if (notes) {
+    for (const prefixRe of [
+      /(?:^|\n)\s*[-*]\s*疑似根因[:：]\s*(.+)/,
+      /(?:^|\n)\s*[-*]\s*已验证事实[:：]\s*(.+)/,
+      /(?:^|\n)\s*[-*]\s*关联任务[:：]\s*(.+)/
+    ]) {
+      const match = notes.match(prefixRe)
+      if (match && match[1]) {
+        const cleaned = collapseTitleText(match[1]).replace(/^[`"'（(]+/, '')
+        if (cleaned && !/^未确认/.test(cleaned)) return cleaned
+      }
+    }
+  }
+  const answer = typeof job?.answer === 'string' ? job.answer : ''
+  if (answer) {
+    const first = collapseTitleText(answer)
+      .replace(/^(?:已定位到问题[（(]?|已排查[，,]?\s*|确认是问题[（(]?)/, '')
+      .replace(/[）)]?\s*[,，]?\s*这边安排.*$/, '')
+    if (first) return first
+  }
+  return ''
+}
+
+export function buildFixChatTitle(job) {
+  const keys = []
+  const seen = new Set()
+  const addKey = key => {
+    const normalized = String(key ?? '').trim().toUpperCase()
+    if (!normalized || seen.has(normalized)) return
+    seen.add(normalized)
+    keys.push(normalized)
+  }
+  const syncedKeys = extractIssueKeys(job?.syncedNotes)
+  if (syncedKeys.length) {
+    for (const key of syncedKeys) addKey(key)
+  } else {
+    for (const key of Array.isArray(job?.issueKeys) ? job.issueKeys : []) addKey(key)
+    for (const key of extractIssueKeys(job?.internalNotes, job?.answer, job?.question, job?.quotedText)) addKey(key)
+  }
+
+  let summary = summarizeQuestionForTitle(job?.question, 48)
+  if (!summary || summary === '图片反馈' || summary === '附件反馈') {
+    const fromAnalysis = summarizeFixAnswerOrNotes({
+      ...job,
+      internalNotes: job?.syncedNotes || job?.internalNotes
+    })
+    if (fromAnalysis) summary = fromAnalysis
+  }
+  summary = stripIssueKeysFromSummary(summary, keys)
+  if (!summary) {
+    summary = collapseTitleText(job?.senderName || job?.ruleName || 'Bug 修复')
+  }
+
+  const keyPrefix = keys.slice(0, 2).join('/')
+  if (!keyPrefix) return clipTitleChars(summary, CHAT_TITLE_MAX_CHARS)
+  const remain = Math.max(10, CHAT_TITLE_MAX_CHARS - Array.from(keyPrefix).length - 1)
+  return `${keyPrefix} ${clipTitleChars(summary, remain)}`
+}
+
 export function extractMediaRefs(input) {
   if (!input || typeof input !== 'object') return []
   const messageId = input.message_id || input.messageId || ''
@@ -1291,7 +1576,7 @@ export function transcriptBaseline(transcript) {
   }
 }
 
-export function analyzeTranscript(transcript, requestId, baseline = null) {
+export function analyzeTranscript(transcript, requestId, baseline = null, options = {}) {
   const result = { answer: null, failure: null, manual: false, fallback: false }
   if (!transcript || typeof transcript !== 'object' || typeof requestId !== 'string' || !requestId) return result
   const entries = Array.isArray(transcript.entries) ? transcript.entries : []
@@ -1305,9 +1590,14 @@ export function analyzeTranscript(transcript, requestId, baseline = null) {
   if (start >= 0) {
     let answer = null
     let failure = null
+    let boundedByNextRequest = false
     for (let index = start + 1; index < entries.length; index += 1) {
       const entry = entries[index]
       if (entry?.kind === 'message' && entry.role === 'user') {
+        if (typeof entry.text === 'string' && /\[Reply:\s*msg\s+[^\]]+\]/i.test(entry.text) && !entry.text.includes(requestId)) {
+          boundedByNextRequest = true
+          break
+        }
         result.manual = true
         continue
       }
@@ -1318,13 +1608,23 @@ export function analyzeTranscript(transcript, requestId, baseline = null) {
       if (entry?.kind === 'message' && entry.role === 'assistant' &&
           typeof entry.text === 'string' && entry.text.trim()) answer = entry.text
     }
-    if (done) {
+    if (done || boundedByNextRequest) {
       result.answer = answer
       result.failure = failure
     }
     return result
   }
-  if (!baseline) return result
+  if (!baseline) {
+    if (options?.allowTailFallback && done) {
+      const lastAssistant = lastAssistantEntryText(entries)
+      if (lastAssistant) {
+        result.answer = lastAssistant
+        result.manual = true
+        result.fallback = true
+      }
+    }
+    return result
+  }
   let startIndex = entries.length
   if (baseline.entryCount === 0) {
     startIndex = 0
@@ -1453,11 +1753,14 @@ export function findTranscriptFailure(transcript, requestId) {
   return null
 }
 
-export function replyArgs(job) {
+export function replyArgs(job, options = {}) {
+  const idempotencyKey = typeof options?.idempotencyKey === 'string' && options.idempotencyKey.trim()
+    ? options.idempotencyKey.trim()
+    : job.id
   return ['--profile', job.profile, 'chat', '+messages-reply', '--as', 'user',
     '--message-id', job.message,
     '--content', '-', '--body-stdin', '--ai-tag=true', '--wait-delivery',
-    '--idempotency-key', job.id, '--yes', '--format', 'json']
+    '--idempotency-key', idempotencyKey, '--yes', '--format', 'json']
 }
 
 export function ackReactionArgs(config, conversationId, messageId, emoji = '收到') {

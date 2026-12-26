@@ -1,6 +1,8 @@
 import {
-  reorderRules, ids, mergeOptions, accountRules, pruneLabels, parsePrefixes,
-  normalizePrefixText, removePrefix, duplicateRule, validateTriggerRegex, validateRuleDraft,
+  reorderRules, ids, mergeOptions, accountRules, pruneLabels, parsePrefixes, parseExcludeWords,
+  normalizePrefixText, removePrefix, normalizeExcludeWordsText, removeExcludeWord,
+  MAX_EXCLUDE_WORDS, MAX_EXCLUDE_WORDS_CHARS,
+  duplicateRule, validateTriggerRegex, validateRuleDraft,
   profileWarning, readableName, formatShortTime, formatJobMeta, canResetJobSession,
   scopeCategory, switchScopeCategory, switchScopeTargetMode,
   diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId
@@ -31,11 +33,11 @@ const matchModeHints = {
 }
 const statusNames = {
   queued: '排队中', working: 'Bot 处理中', review: '待审核', sending: '发送中',
-  sent: '已送达', executed: '已执行', simulated: '模拟完成', rejected: '已忽略', cancelled: '已取消', unknown: '结果待确认'
+  sent: '已送达', executed: '已执行', skipped: '已跳过', simulated: '模拟完成', rejected: '已忽略', cancelled: '已取消', unknown: '结果待确认'
 }
 const connectionNames = { ready: '已就绪', connecting: '连接中', reconnecting: '重连中', partial: '部分就绪', error: '异常', stopped: '已停止' }
 const sourceNames = { recent: '最近单聊', company: '公司通讯录', friend: '个人好友', group: '群成员' }
-const terminalStatuses = new Set(['sent', 'executed', 'rejected', 'simulated', 'cancelled'])
+const terminalStatuses = new Set(['sent', 'executed', 'skipped', 'rejected', 'simulated', 'cancelled'])
 const activeStatuses = new Set(['queued', 'working', 'sending'])
 
 let state, draft, selected = '', dirty = false, busy = false, tab = 'messages'
@@ -48,8 +50,20 @@ let stageTimer, timeoutText = null, settingTexts = {}, saveNotice = ''
 let lastDeleted = null, confirmIgnoreAll = false, editorStateUpdater = null
 let openDiagnostics = false
 let diagnosticTrigger = null, triggerNotice = null
-const profileDrafts = new Map(), answers = new Map()
+const profileDrafts = new Map(), answers = new Map(), fixAnswers = new Map(), manualReplies = new Map(), correctionAnswers = new Map()
+const manualComposeJobs = new Set(), correctionComposeJobs = new Set()
 const clone = value => structuredClone(value)
+
+const DEFAULT_AI_REPLY_PREFIX = '【AI助手回复，非本人】'
+function currentAiReplyPrefix() {
+  if (typeof draft?.aiReplyPrefix === 'string') return draft.aiReplyPrefix.trim()
+  if (typeof state?.config?.aiReplyPrefix === 'string') return state.config.aiReplyPrefix.trim()
+  return DEFAULT_AI_REPLY_PREFIX
+}
+function aiPrefixHint(suffix = '') {
+  const prefix = currentAiReplyPrefix()
+  return prefix ? `发送时自动加上「${prefix}」前缀${suffix}` : `发送时不加 AI 前缀（直接发送正文）${suffix}`
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag)
@@ -344,7 +358,7 @@ function chooseRule(id, reveal = false) {
 function addRule() {
   const rule = {
     id: `rule_${crypto.randomUUID()}`, name: '新规则', enabled: false, kind: 'group', targets: [],
-    bot: options.bots[0] || '', prefix: 'bug, 看下, 报错', allowedSenders: '', mode: 'review',
+    bot: options.bots[0] || '', prefix: 'bug, 看下, 报错', excludeWords: '', allowedSenders: '', mode: 'review',
     sessionMode: 'continuous', matchMode: 'contains', replyPrompt: '', targetChatId: '', expiresAt: ''
   }
   change({ rules: [...draft.rules, rule] }); chooseRule(rule.id, true)
@@ -501,7 +515,9 @@ function renderRows(focusId) {
     const prefixLabel = rule.matchMode === 'regex'
       ? (String(rule.prefix || '').trim() || '无')
       : (prefixes.length ? prefixes.join(' / ') : '无')
-    const matchLabel = `${rule.matchMode === 'contains' ? '包含' : rule.matchMode === 'regex' ? '正则' : '前缀'} ${prefixLabel}`
+    const excludes = parseExcludeWords(rule.excludeWords)
+    const excludeSuffix = excludes.length ? ` · 排除 ${excludes.length} 词` : ''
+    const matchLabel = `${rule.matchMode === 'contains' ? '包含' : rule.matchMode === 'regex' ? '正则' : '前缀'} ${prefixLabel}${excludeSuffix}`
     const body = el('div', { class: 'grow rule-body', onclick: () => chooseRule(rule.id, true) },
       el('div', { class: 'rule-title' },
         text(index + 1, 'badge'),
@@ -768,6 +784,21 @@ function renderPrefixChips(container, warning, value, kind, matchMode = 'prefix'
   warning.hidden = !message
 }
 
+function renderExcludeChips(container, warning, value, onRemove = null) {
+  const words = parseExcludeWords(value)
+  container.replaceChildren(...words.map((item, index) => el('span', { class: 'chip' },
+    item,
+    onRemove ? button('×', event => { event.stopPropagation(); onRemove(index) }, {
+      class: 'chip-remove', 'aria-label': `删除排除词 ${item}`, title: `删除排除词 ${item}`
+    }) : null)))
+  container.hidden = !words.length
+  let message = ''
+  if (String(value || '').length > MAX_EXCLUDE_WORDS_CHARS) message = `排除词过长（最多 ${MAX_EXCLUDE_WORDS_CHARS} 字）。`
+  else if (words.length > MAX_EXCLUDE_WORDS) message = `已填写 ${words.length} 个排除词，最多支持 ${MAX_EXCLUDE_WORDS} 个。`
+  warning.textContent = message
+  warning.hidden = !message
+}
+
 function numberSetting(key, label, min, max) {
   const valueText = settingTexts[key] ?? String(draft[key] ?? 0)
   const hint = el('p', { class: 'small danger-text', hidden: true }, `请输入 ${min}–${max} 之间的整数。`)
@@ -846,6 +877,38 @@ function renderEditor() {
     if (event.key === 'Enter' && matchMode !== 'regex') { event.preventDefault(); normalizePrefix() }
   })
   prefixInput.addEventListener('blur', normalizePrefix)
+
+  const excludeChips = el('div', { class: 'prefix-chips', 'aria-label': '已识别的排除词' })
+  const excludeWarning = el('p', { class: 'small danger-text', hidden: true })
+  const excludeInput = el('input', {
+    value: rule.excludeWords || '', type: 'text', maxLength: MAX_EXCLUDE_WORDS_CHARS,
+    'aria-label': '排除词（可选，命中则跳过）',
+    placeholder: '例如：测试用例已上传、可开始开发, 缺陷已验证通过（用逗号或分号分隔）'
+  })
+  const removeExcludeAt = index => {
+    const next = removeExcludeWord(excludeInput.value, index)
+    excludeInput.value = next
+    syncExclude(next)
+    excludeInput.focus()
+  }
+  const syncExclude = value => {
+    patch({ excludeWords: value })
+    renderExcludeChips(excludeChips, excludeWarning, value, removeExcludeAt)
+    editorStateUpdater?.()
+  }
+  renderExcludeChips(excludeChips, excludeWarning, rule.excludeWords || '', removeExcludeAt)
+  excludeInput.addEventListener('input', () => syncExclude(excludeInput.value))
+  const normalizeExclude = () => {
+    const normalized = normalizeExcludeWordsText(excludeInput.value)
+    if (excludeInput.value !== normalized) {
+      excludeInput.value = normalized
+      syncExclude(normalized)
+    }
+  }
+  excludeInput.addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); normalizeExclude() }
+  })
+  excludeInput.addEventListener('blur', normalizeExclude)
 
   const promptInput = el('textarea', {
     rows: 3, value: rule.replyPrompt, maxLength: 1000, 'aria-label': '回复要求（可选，最多 1000 字）',
@@ -951,10 +1014,18 @@ function renderEditor() {
     el('p', { class: 'small muted' }, matchMode === 'regex'
       ? '支持标准正则或 /表达式/flags（允许 i/m/s/u，不写斜杠默认忽略大小写）。连续消息（含先发截图再发触发词）会自动合并上下文。'
       : '支持多个触发词，用逗号（, / ，）或分号（; / ；）分隔，回车会整理去重；不区分大小写。连续消息（含先发截图再发触发词）会自动合并上下文。'),
+    el('label', { class: 'field' }, el('span', {}, '排除词（可选，命中则跳过）'), excludeInput),
+    excludeChips,
+    excludeWarning,
+    el('p', { class: 'small muted' }, '消息去除链接、单号与标点后只包含某个排除词时会直接跳过（优先于触发词，不入队、不贴表情、不调用 Bot）；用逗号或分号分隔（保留顿号“、”作为短语内字符）。请填写完整确定性通知短句；附带其他文字的混合消息不会被过滤，仍会按触发词处理。'),
     select('回复方式', rule.mode, [{ value: 'review', label: '先起草，审核后发送' }, { value: 'auto', label: '自动以本人身份回复' }, { value: 'exec', label: '仅交给 Bot 执行，不回钉钉' }], mode => { patch({ mode }); renderEditor() }),
     el('p', { class: 'small muted' }, '权限边界：审核只控制是否通过你的钉钉身份发送；Bot 能读写哪些文件、工具和数据库由 Orca 中该 Bot 的配置决定，请确认 Bot 本身为只读或已受控。')
   )
-  if (rule.mode === 'auto') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 答案将直接以你的身份发送（带“AI助手回复，非本人”标记）。冷却时间与每日上限可在“设置 → 自动回复保护”中配置：冷却按“规则 + 钉钉会话”计时，每日上限按账号当天所有自动规则合计；触发保护时消息会转为待审核，不会自动发送。'))
+  if (rule.mode === 'auto') {
+    const prefix = currentAiReplyPrefix()
+    const tagNote = prefix ? `（带“${prefix}”标记）` : '（不带 AI 前缀标记）'
+    form.append(el('p', { class: 'notice' }, `保存并启动后，Bot 答案将直接以你的身份发送${tagNote}。冷却时间与每日上限可在“设置 → 自动回复保护”中配置：冷却按“规则 + 钉钉会话”计时，每日上限按账号当天所有自动规则合计；触发保护时消息会转为待审核，不会自动发送。`))
+  }
   if (rule.mode === 'exec') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 会直接执行任务；插件不会向钉钉发送任何回复，也不贴「收到」表情。任务完成后在消息列表标为“已执行”，可查看 Bot 输出但不会发送；Bot 的本机工具权限仍由 Orca 中该 Bot 的配置决定。'))
   const targetChatIdField = input('目标会话 ID（可选，仅执行（exec）模式可用）', rule.targetChatId || '', value => patch({ targetChatId: value }), {
     maxLength: 128,
@@ -1037,7 +1108,7 @@ function renderEditor() {
 function matches(job, filter = messageFilter, query = messageQuery) {
   const needle = query.trim().toLowerCase()
   return (filter === 'all' || (filter === 'active' ? activeStatuses.has(job.status) : job.status === filter)) &&
-    (!needle || [job.ruleName, job.senderName, job.conversationName, job.question, job.answer].some(value => value?.toLowerCase().includes(needle)))
+    (!needle || [job.ruleName, job.senderName, job.conversationName, job.question, job.answer, job.skipReason].some(value => value?.toLowerCase().includes(needle)))
 }
 
 async function loadHistory(reset = false) {
@@ -1148,7 +1219,7 @@ function renderMessages() {
   const statusSelect = el('select', { 'aria-label': '消息状态' })
   for (const [value, label] of [
     ['all', '全部消息'], ['active', '处理中'], ['review', '待审核'], ['unknown', '待确认'],
-    ['sent', '已送达'], ['executed', '已执行'], ['rejected', '已忽略'], ['simulated', '模拟完成'], ['cancelled', '已取消']
+    ['sent', '已送达'], ['executed', '已执行'], ['skipped', '已跳过'], ['rejected', '已忽略'], ['simulated', '模拟完成'], ['cancelled', '已取消']
   ]) statusSelect.append(el('option', { value, selected: messageFilter === value }, label))
   statusSelect.value = messageFilter
   statusSelect.addEventListener('change', () => setMessageFilter(statusSelect.value))
@@ -1291,16 +1362,110 @@ function renderJobs() {
       const regenerate = button('重新生成', () => { answers.delete(job.id); run('bridge.retryJob', { id: job.id }) }, {
         class: 'btn-sm', title: '重新调用 Bot 生成回复，会覆盖当前草稿'
       })
+      const syncLatest = (!job.auto && !['send', 'storage'].includes(job.errorStage || '') && (job.sessionChat || job.requestId))
+        ? button('同步最新回复', () => { answers.delete(job.id); run('bridge.syncResult', { id: job.id }) }, {
+          class: 'btn-sm', title: '从 Orca 原会话拉取最新一条 Bot 回复，适合跟 Bot 对话后刷新草稿'
+        })
+        : null
       const ignore = button('忽略', () => run('bridge.reject', { id: job.id }), { class: 'btn-sm' })
       item.append(
         el('div', { class: 'msg-block msg-answer msg-draft' },
           el('div', { class: 'msg-head' }, el('span', { class: 'msg-label' }, '回复'), charCount),
           answer,
-          el('p', { class: 'small muted ai-hint' }, '发送时自动加上「AI助手回复，非本人」前缀；⌘/Ctrl + Enter 发送')),
-        row(send, regenerate, ignore)
+          el('p', { class: 'small muted ai-hint' }, aiPrefixHint('；⌘/Ctrl + Enter 发送'))),
+        row(send, regenerate, syncLatest, ignore)
       )
+    } else if (job.status === 'skipped') {
+      item.append(messageBlock('Bot 判定无需回复', job.skipReason || '未提供具体原因', 'skip'))
     } else if (job.answer) {
       item.append(messageBlock(job.execOnly ? 'Bot 输出（未发送）' : '回复', job.answer, 'answer'))
+    }
+
+    if (job.internalNotes) {
+      item.append(el('details', { class: 'internal-notes' },
+        el('summary', {}, '内部排查依据（仅自己可见，不发往钉钉）'),
+        el('pre', { class: 'internal-notes-body' }, job.internalNotes)))
+    }
+    if (job.syncedNotes && job.syncedNotes !== job.internalNotes) {
+      item.append(el('details', { class: 'internal-notes' },
+        el('summary', {}, '讨论后最新结论（仅自己可见，转交修复将自动带上）'),
+        el('pre', { class: 'internal-notes-body' }, job.syncedNotes)))
+    }
+
+    const canCorrectSent = job.status === 'sent' && !job.simulated && !job.execOnly
+    const showCorrectionEditor = canCorrectSent && correctionComposeJobs.has(job.id)
+    if (canCorrectSent && job.correctionStatus === 'sent' && !showCorrectionEditor) {
+      item.append(el('div', { class: 'fix-panel fix-sent' },
+        el('div', { class: 'row between' }, text('已补发更正回复', 'badge status-ok')),
+        job.correctionAnswer ? messageBlock('更正回复', job.correctionAnswer, 'answer') : null))
+    }
+    if (canCorrectSent && job.correctionStatus === 'failed' && job.correctionError && !showCorrectionEditor) {
+      item.append(el('div', { class: 'job-error' }, el('strong', {}, '更正发送失败'), el('div', {}, job.correctionError)))
+    }
+    if (showCorrectionEditor) {
+      const corrBox = el('textarea', {
+        rows: 3, value: correctionAnswers.get(job.id) ?? job.correctionAnswer ?? '', maxLength: 16000,
+        placeholder: '输入要补发给原监控人的更正内容…',
+        'aria-label': `补发更正：${job.senderName || job.ruleName}`
+      })
+      const corrCount = text(`${corrBox.value.length}/16000`, 'small muted char-count')
+      const sendCorr = button('发送更正回复', () => {
+        correctionComposeJobs.delete(job.id)
+        correctionAnswers.delete(job.id)
+        run('bridge.sendCorrectionReply', { id: job.id, answer: corrBox.value })
+      }, {
+        class: 'primary btn-sm',
+        disabled: !corrBox.value.trim(),
+        title: '以原钉钉会话引用原消息补发一条更正回复'
+      })
+      corrBox.addEventListener('input', () => {
+        correctionAnswers.set(job.id, corrBox.value)
+        sendCorr.disabled = !corrBox.value.trim()
+        corrCount.textContent = `${corrBox.value.length}/16000`
+      })
+      const closeCorr = button('收起', () => {
+        correctionComposeJobs.delete(job.id)
+        renderMessages()
+      }, { class: 'btn-sm' })
+      item.append(el('div', { class: 'fix-panel' },
+        job.correctionError ? el('div', { class: 'job-error' }, el('strong', {}, '更正发送失败'), el('div', {}, job.correctionError)) : null,
+        job.correctionNote ? el('p', { class: 'small muted' }, job.correctionNote) : null,
+        el('div', { class: 'msg-head' }, el('span', { class: 'msg-label' }, '补发更正回复'), corrCount),
+        corrBox,
+        el('p', { class: 'small muted ai-hint' }, aiPrefixHint('，不影响原回复记录')),
+        row(sendCorr, closeCorr)))
+    }
+
+    const canManualComposeUnknown = job.status === 'unknown' && !job.execOnly && !['send', 'storage'].includes(job.errorStage) && !job.auto
+    if (canManualComposeUnknown && manualComposeJobs.has(job.id)) {
+      const manualBox = el('textarea', {
+        rows: 3, value: manualReplies.get(job.id) ?? job.answer ?? '', maxLength: 16000,
+        placeholder: '输入要直接发给对方的回复内容…',
+        'aria-label': `手写回复：${job.ruleName}`
+      })
+      const charCount = text(`${manualBox.value.length}/16000`, 'small muted char-count')
+      const sendManual = button(job.simulated ? '完成模拟' : '直接发送', () => {
+        manualComposeJobs.delete(job.id)
+        manualReplies.delete(job.id)
+        run('bridge.approve', { id: job.id, answer: manualBox.value })
+      }, {
+        class: 'primary btn-sm',
+        disabled: !manualBox.value.trim(),
+        title: '跳过同步，直接发送手写内容并解除当前会话待确认占用'
+      })
+      manualBox.addEventListener('input', () => {
+        manualReplies.set(job.id, manualBox.value)
+        sendManual.disabled = !manualBox.value.trim()
+        charCount.textContent = `${manualBox.value.length}/16000`
+      })
+      const closeManual = button('收起', () => { manualComposeJobs.delete(job.id); renderMessages() }, { class: 'btn-sm' })
+      item.append(
+        el('div', { class: 'msg-block msg-answer msg-draft' },
+          el('div', { class: 'msg-head' }, el('span', { class: 'msg-label' }, '手写回复'), charCount),
+          manualBox,
+          el('p', { class: 'small muted ai-hint' }, aiPrefixHint('，并解除会话占用'))),
+        row(sendManual, closeManual)
+      )
     }
 
     const actions = []
@@ -1309,10 +1474,128 @@ function renderJobs() {
         class: 'btn-sm danger', title: '只取消此任务，不影响监听和其他任务'
       }))
     }
+    if (job.status === 'skipped') {
+      actions.push(button('重新生成', () => run('bridge.retryJob', { id: job.id }), {
+        class: 'btn-sm', title: '重新调用 Bot 处理此消息（自动规则将进入待审核）'
+      }))
+    }
     if (job.status === 'unknown' && ['bot', 'timeout', 'response', 'session'].includes(job.errorStage) && !job.auto) actions.push(button(job.execOnly ? '重新执行' : '重新生成', () => run('bridge.retryJob', { id: job.id }), { class: 'btn-sm' }))
     if (job.status === 'unknown' && !['send', 'storage'].includes(job.errorStage) && !job.auto) actions.push(button('同步结果', () => run('bridge.syncResult', { id: job.id }), { class: 'btn-sm', title: '从 Orca 原会话读取该任务是否已有 Bot 回复，不会重新调用 Bot' }))
+    if (canManualComposeUnknown && !manualComposeJobs.has(job.id)) {
+      actions.push(button('手写回复', () => { manualComposeJobs.add(job.id); renderMessages() }, {
+        class: 'btn-sm', title: '不等待 Bot 同步，直接手写一句话发给对方并解除待确认'
+      }))
+    }
     if (job.status === 'unknown') actions.push(button('解除待确认', () => run('bridge.dismissUnknown', { id: job.id }), { class: 'btn-sm' }))
+    if (canCorrectSent && (job.sessionChat || job.requestId)) {
+      actions.push(button('同步最新结论', () => action(async () => {
+        correctionAnswers.delete(job.id)
+        const next = await api.request('bridge.syncResult', { id: job.id })
+        acceptSnapshot(next)
+        const updated = (next?.jobs || []).find(entry => entry.id === job.id)
+        if (updated?.correctionStatus === 'draft') correctionComposeJobs.add(job.id)
+        await loadHistory(true); renderMessages()
+      }), {
+        class: 'btn-sm',
+        title: '从 Orca 原会话拉取讨论后的最新回复与结论（不自动发钉钉，转交修复将自动带上）'
+      }))
+    }
+    if (canCorrectSent && !showCorrectionEditor) {
+      const corrLabel = job.correctionStatus === 'sent'
+        ? '再次补发更正'
+        : job.correctionStatus === 'failed'
+          ? '重试补发更正'
+          : job.correctionStatus === 'draft'
+            ? '展开更正草稿'
+            : '补发更正'
+      actions.push(button(corrLabel, () => {
+        correctionComposeJobs.add(job.id)
+        renderMessages()
+      }, {
+        class: 'btn-sm',
+        title: '原回复发送后如需对外纠正，可补发一条更正消息'
+      }))
+    }
     if (actions.length) item.append(row(...actions))
+
+    const canFixWorkflow = !job.simulated && !job.execOnly && ['review', 'sent'].includes(job.status)
+    if (canFixWorkflow) {
+      const fixStatus = job.fixStatus || 'none'
+      const anotherWorking = (state.jobs || []).some(other => other.id !== job.id && other.fixStatus === 'working')
+      if (fixStatus === 'none') {
+        item.append(el('div', { class: 'fix-panel' },
+          row(
+            button('转交 Bug 修复', () => run('bridge.handoffFix', { id: job.id }), {
+              class: 'btn-sm primary',
+              disabled: anotherWorking,
+              title: anotherWorking ? '已有其他修复任务正在进行中，请等待其完成或取消后再转交' : '带着排查结论新建「Bug 排查修复」会话修复，完成后拿到回执再发回原监控人'
+            }),
+            button('无需修复', () => run('bridge.dismissFix', { id: job.id }), { class: 'btn-sm' })
+          )))
+      } else if (fixStatus === 'working') {
+        item.append(el('div', { class: 'fix-panel fix-working' },
+          el('div', { class: 'row between' },
+            text('正在由「Bug 排查修复」处理中（后台每 15 秒自动跟进）…', 'small'),
+            row(
+              button('同步修复结果', () => run('bridge.syncFix', { id: job.id }), { class: 'btn-sm' }),
+              button('取消跟踪', () => run('bridge.cancelFix', { id: job.id }), { class: 'btn-sm danger' })
+            ))))
+      } else if (fixStatus === 'ready' || (fixStatus === 'failed' && job.fixAnswer)) {
+        const fixBox = el('textarea', {
+          rows: 3, value: fixAnswers.get(job.id) ?? job.fixAnswer ?? '', maxLength: 16000,
+          'aria-label': `复测通知内容：${job.senderName || job.ruleName}`
+        })
+        const fixCount = text(`${fixBox.value.length}/16000`, 'small muted char-count')
+        const sendFix = button(`发送复测通知给 ${readableName(job.senderName || '监控人')}`, () => {
+          fixAnswers.delete(job.id)
+          run('bridge.sendFixReply', { id: job.id, answer: fixBox.value })
+        }, {
+          class: 'primary btn-sm',
+          disabled: !fixBox.value.trim(),
+          title: '以原钉钉会话引用原消息发送修复完成通知'
+        })
+        fixBox.addEventListener('input', () => {
+          fixAnswers.set(job.id, fixBox.value)
+          sendFix.disabled = !fixBox.value.trim()
+          fixCount.textContent = `${fixBox.value.length}/16000`
+        })
+        item.append(el('div', { class: 'fix-panel fix-ready' },
+          job.fixError ? el('div', { class: 'job-error' }, el('strong', {}, '修复提示'), el('div', {}, job.fixError)) : null,
+          el('div', { class: 'msg-head' }, el('span', { class: 'msg-label' }, '修复完成 · 复测通知草稿'), fixCount),
+          fixBox,
+          job.fixInternal ? el('details', { class: 'internal-notes' },
+            el('summary', {}, '修复修改摘要（仅自己可见）'),
+            el('pre', { class: 'internal-notes-body' }, job.fixInternal)) : null,
+          row(
+            sendFix,
+            button('重新同步回执', () => { fixAnswers.delete(job.id); run('bridge.syncFix', { id: job.id }) }, { class: 'btn-sm' }),
+            button('忽略复测通知', () => run('bridge.dismissFix', { id: job.id }), { class: 'btn-sm' })
+          )))
+      } else if (fixStatus === 'failed') {
+        item.append(el('div', { class: 'fix-panel' },
+          job.fixError ? el('div', { class: 'job-error' }, el('strong', {}, '修复失败'), el('div', {}, job.fixError)) : null,
+          row(
+            button('重新转交 Bug 修复', () => run('bridge.handoffFix', { id: job.id }), {
+              class: 'btn-sm primary',
+              disabled: anotherWorking
+            }),
+            button('同步修复结果', () => run('bridge.syncFix', { id: job.id }), { class: 'btn-sm' }),
+            button('无需修复', () => run('bridge.dismissFix', { id: job.id }), { class: 'btn-sm' })
+          )))
+      } else if (fixStatus === 'sent') {
+        item.append(el('div', { class: 'fix-panel fix-sent' },
+          el('div', { class: 'row between' },
+            text('已发复测通知给原监控人', 'badge status-ok'),
+            null),
+          job.fixAnswer ? messageBlock('复测通知', job.fixAnswer, 'answer') : null,
+          job.fixInternal ? el('details', { class: 'internal-notes' },
+            el('summary', {}, '修复修改摘要（仅自己可见）'),
+            el('pre', { class: 'internal-notes-body' }, job.fixInternal)) : null))
+      } else if (fixStatus === 'dismissed') {
+        item.append(el('div', { class: 'fix-panel fix-dismissed' },
+          text('已标记无需修复', 'small muted')))
+      }
+    }
 
     const quick = []
     if (job.sessionChat || !job.simulated) {
@@ -1359,7 +1642,7 @@ function renderJobs() {
   const footerActions = []
   if (ended > 0 && messageFilter === 'all' && !messageQuery.trim()) {
     footerActions.push(button(`清理已结束 (${ended})`, clearEnded, {
-      class: 'btn-sm link-btn', title: '只清理已送达/已执行/已忽略/模拟完成/已取消记录，保留待确认、处理中任务与会话映射'
+      class: 'btn-sm link-btn', title: '只清理已送达/已执行/已跳过/已忽略/模拟完成/已取消记录，保留待确认、处理中任务与会话映射'
     }))
   }
   if (historyLoading || (historyMore && jobs.length < (matched ?? state.counts.total))) footerActions.push(button(historyLoading ? '加载中…' : '加载更多消息', () => { void loadHistory() }, {
@@ -1432,6 +1715,14 @@ function renderSettings() {
       settingCheck('Orca 启动时自动恢复监听', 'autoStart', '默认关闭；开启后打开 Orca 会自动连接已启用规则的监听范围。', false)
     ),
     card(
+      el('h3', {}, '回复前缀'),
+      input('AI 回复前缀（留空则不加前缀）', draft.aiReplyPrefix ?? DEFAULT_AI_REPLY_PREFIX, value => change({ aiReplyPrefix: value }), {
+        maxLength: 64,
+        placeholder: `默认：${DEFAULT_AI_REPLY_PREFIX}`
+      }),
+      el('p', { class: 'small muted' }, `自动回复、人工确认、补发更正与复测通知发送到钉钉时，都会在正文第一行加上该前缀（默认「${DEFAULT_AI_REPLY_PREFIX}」）；留空则直接发送正文。`)
+    ),
+    card(
       el('h3', {}, '自动回复保护'),
       el('p', { class: 'small muted' }, `今日自动发送尝试 ${state.autoUsageToday ?? 0} / ${draft.autoDailyLimit || '不限'}（包含结果待确认）`),
       el('p', { class: 'small muted' }, '作用于回复方式为“自动”的规则。冷却按“同规则 + 同钉钉会话”计时；每日上限按账号当天所有自动规则的自动发送尝试合计。触发冷却或达到上限时，消息会转为待审核，不会自动发送。'),
@@ -1457,7 +1748,7 @@ function renderSettings() {
         })), { disabled: state.counts.active > 0, class: 'btn-sm' }),
         button(`清理已结束记录（${ended} 条）`, clearEnded, {
           disabled: ended === 0 || busy, class: 'btn-sm',
-          title: '只清理已送达/已执行/已忽略/模拟完成/已取消记录，保留待确认、处理中任务和会话映射'
+          title: '只清理已送达/已执行/已跳过/已忽略/模拟完成/已取消记录，保留待确认、处理中任务和会话映射'
         })
       ),
       el('p', { class: 'small muted' }, '清理已结束记录不会影响待确认、处理中和待审核任务，也不会清除会话映射。'),

@@ -182,7 +182,7 @@ test('exec targetChatId delivers directly without session mapping and simulate s
     assert.ok(first)
     assert.equal(first.args[first.args.indexOf('--chat') + 1], 'target-chat-1')
     assert.equal(first.args[first.args.indexOf('--to') + 1], 'bot:BotDirect')
-    assert.equal(first.args[first.args.indexOf('--from') + 1], 'dingtalk-personal-copilot')
+    assert.equal(first.args[first.args.indexOf('--from') + 1], 'dingtalk-copilot-direct')
     assert.ok(first.text.includes(
       '这是来自钉钉个人副驾驶规则 `直达执行规则` 的实时事件推送，请直接在本会话中按当前任务上下文处理，不要回发插件或调用 `orchestration reply`'
     ))

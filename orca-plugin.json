@@ -1,16 +1,16 @@
 {
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
-  "id": "dingtalk-personal-copilot",
-  "name": "钉钉个人副驾驶",
-  "version": "0.1.6",
-  "description": "DingTalk Personal Copilot for Orca: route selected DingTalk personal IM messages to local Orca Bots and send reviewed or auto replies as yourself.",
+  "id": "dingtalk-copilot-direct",
+  "name": "钉钉个人副驾驶（直达定制版）",
+  "version": "0.2.0-custom.1",
+  "description": "DingTalk Personal Copilot for Orca（直达定制版 Fork，基于 wds980312 上游 v0.1.8）：将选中的钉钉个人 IM 消息直接投递到指定 Orca Bot 会话并支持原子规则管理、到期自动停用与长稳监听自愈。",
   "license": "MIT",
   "author": {
     "name": "wds980312",
     "url": "https://github.com/wds980312"
   },
-  "repository": "https://github.com/wds980312/orca-dingtalk-copilot",
+  "repository": "https://github.com/liujunGH/orca-dingtalk-copilot",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.jpg",
@@ -56,8 +56,8 @@
     ],
     "panels": [
       {
-        "id": "dingtalk-personal-copilot",
-        "title": "钉钉个人副驾驶",
+        "id": "dingtalk-copilot-direct",
+        "title": "钉钉个人副驾驶（直达定制版）",
         "icon": "blocks",
         "entry": "panel/index.html"
       }

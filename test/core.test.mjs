@@ -16,7 +16,11 @@ import {
   diagnoseUnmatchedEvent, TOPIC_SESSION_WINDOW_MS, REJECTION_REASON_LABELS,
   eventSafetyReason, manualTriggerQuestion, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_PAYLOAD_BYTES,
   MAX_TARGET_CHAT_ID, normalizeTargetChatId, isIsoTimestamp, isRuleExpired, expireRulesInConfig,
-  LOW_FREQUENCY_RETRY_MS, SLEEP_WAKE_TICK_MS, SLEEP_WAKE_GAP_MS, isSleepWakeGap
+  LOW_FREQUENCY_RETRY_MS, SLEEP_WAKE_TICK_MS, SLEEP_WAKE_GAP_MS, isSleepWakeGap,
+  NO_REPLY_MARKER, MAX_EXCLUDE_WORDS, MAX_EXCLUDE_WORDS_CHARS,
+  AI_REPLY_PREFIX, MAX_AI_REPLY_PREFIX_CHARS, resolveAiReplyPrefix, formatAiReply, isAiReplyContent,
+  parseExcludeWords, findExcludedWord, containsInternalMarker, containsNoReplyMarker,
+  parseNoReplyDirective, parseReplyEnvelope, parseFixReplyEnvelope, buildFixChatTitle
 } from '../src/core.mjs'
 
 const rule = {
@@ -1058,4 +1062,187 @@ test('expired rules are detected and disabled without mutating the input config'
   assert.equal(expired.rules[1].enabled, true)
   assert.equal(config.rules[0].enabled, true)
   assert.equal(JSON.stringify(config), snapshot)
+})
+test('excludeWords parses phrases, preserves 顿号 and filters only deterministic notifications', () => {
+  assert.deepEqual(parseExcludeWords('测试用例已上传、可开始开发, 已验证通过; 已关闭'), [
+    '测试用例已上传、可开始开发',
+    '已验证通过',
+    '已关闭'
+  ])
+  const notifyRule = { ...rule, matchMode: 'contains', prefix: 'bug, 报错', excludeWords: '测试用例已上传、可开始开发, 已验证通过' }
+  assert.equal(findExcludedWord(notifyRule, 'http://192.168.16.239:8080/browse/DHRVI-1978\n测试用例已上传、可开始开发'), '测试用例已上传、可开始开发')
+  assert.equal(findExcludedWord(notifyRule, 'DHRVI-2100 已验证通过！'), '已验证通过')
+  assert.equal(findExcludedWord(notifyRule, '测试用例已上传、可开始开发，但保存报错'), '')
+  assert.equal(evaluateEvent(notifyRule, { ...event, content: 'http://192.168.16.239:8080/browse/DHRVI-1978\n测试用例已上传、可开始开发' }).reason, 'excluded')
+  assert.equal(evaluateEvent(notifyRule, { ...event, content: '测试用例已上传、可开始开发，但保存报错' }).matched, true)
+})
+
+test('validateConfig normalizes optional excludeWords and rejects malformed values', () => {
+  const valid = validateConfig({ ...defaults, profile: 'corp:user', rules: [{ ...rule, excludeWords: '已验证通过, 已关闭' }] })
+  assert.equal(valid.rules[0].excludeWords, '已验证通过, 已关闭')
+  const tooMany = Array.from({ length: MAX_EXCLUDE_WORDS + 1 }, (_, i) => `词${i}`).join(', ')
+  assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', rules: [{ ...rule, excludeWords: tooMany }] }))
+  assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', rules: [{ ...rule, excludeWords: 'x'.repeat(MAX_EXCLUDE_WORDS_CHARS + 1) }] }))
+  assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', rules: [{ ...rule, excludeWords: 'a\nb' }] }))
+})
+
+test('NO_REPLY protocol accepts a clean first-line directive and flags leaked markers', () => {
+  assert.equal(NO_REPLY_MARKER, '[[NO_REPLY]]')
+  assert.equal(containsNoReplyMarker('normal reply'), false)
+  assert.deepEqual(parseNoReplyDirective('正常排查回复'), { kind: 'none', reason: '' })
+  assert.deepEqual(parseNoReplyDirective('[[NO_REPLY]] 开发启动通知'), { kind: 'skip', reason: '开发启动通知' })
+  assert.deepEqual(parseNoReplyDirective('**[[NO_REPLY]]**：纯进度通知\n开发已启动'), {
+    kind: 'skip', reason: '纯进度通知 开发已启动'
+  })
+  assert.deepEqual(parseNoReplyDirective('[[NO_REPLY]]'), { kind: 'skip', reason: 'Bot 判定无需回复' })
+
+  assert.equal(parseNoReplyDirective('【结论】已排查\n[[NO_REPLY]]').kind, 'leaked')
+  assert.equal(parseNoReplyDirective('[[NO_REPLY]] 需要排查\n【结论】保存报错').kind, 'leaked')
+  assert.equal(parseNoReplyDirective('[[NO_REPLY]] 原因\n一\n二\n三').kind, 'leaked')
+  assert.equal(parseNoReplyDirective(`[[NO_REPLY]] ${'长'.repeat(201)}`).kind, 'leaked')
+  assert.equal(parseNoReplyDirective('[[NO_REPLY]] 原因\n[[NO_REPLY]] 重复').kind, 'leaked')
+})
+
+test('skipped jobs remain in the recent duplicate resend window', () => {
+  const now = Date.parse('2026-12-19T10:00:00.000Z')
+  const notifyRule = { ...rule, matchMode: 'contains', prefix: 'bug' }
+  const existing = [{
+    profile: 'corp:user', conversation: 'cid', sender: 'alice', status: 'skipped',
+    question: 'bug 测试用例已上传，但保存报错', createdAt: new Date(now - 1000).toISOString(), mediaRefs: []
+  }]
+  assert.equal(isDuplicateResend({
+    profile: 'corp:user', conversation: 'cid', sender: 'alice',
+    question: 'bug 测试用例已上传，但保存报错'
+  }, existing, notifyRule, now), true)
+})
+
+test('containsInternalMarker, parseReplyEnvelope and parseFixReplyEnvelope separate external reply and guard markers', () => {
+  assert.equal(containsInternalMarker('普通回复'), false)
+  assert.equal(containsInternalMarker('[[REPLY]]'), true)
+  assert.equal(containsInternalMarker('[[/FIX_REPLY]]'), true)
+
+  const structured = parseReplyEnvelope([
+    '[[REPLY]]',
+    '已定位到问题（导出接口未过滤空行），这边安排处理，修好发布测试环境后通知你。',
+    '[[/REPLY]]',
+    '',
+    '【内部排查】',
+    '- 关联任务：DHRVI-2118'
+  ].join('\n'))
+  assert.equal(structured.kind, 'structured')
+  assert.equal(structured.reply, '已定位到问题（导出接口未过滤空行），这边安排处理，修好发布测试环境后通知你。')
+  assert.match(structured.internal, /【内部排查】/)
+
+  const plain = parseReplyEnvelope('直接输出一段回复')
+  assert.equal(plain.kind, 'plain')
+  assert.equal(plain.reply, '直接输出一段回复')
+
+  assert.equal(parseReplyEnvelope('[[REPLY]]\n漏了闭合').kind, 'malformed')
+  assert.equal(parseReplyEnvelope('[[REPLY]]\n\n[[/REPLY]]\n只有内部').kind, 'malformed')
+  assert.equal(parseReplyEnvelope('[[/REPLY]]\n顺序颠倒\n[[REPLY]]').kind, 'malformed')
+  assert.equal(parseReplyEnvelope('[[REPLY]]\n正文含 [[NO_REPLY]]\n[[/REPLY]]').kind, 'malformed')
+
+  const fixParsed = parseFixReplyEnvelope([
+    '[[FIX_REPLY]]',
+    '已修复并部署测试环境，麻烦复测下，有问题随时反馈。',
+    '[[/FIX_REPLY]]',
+    '',
+    '修改文件：src/Export.vue'
+  ].join('\n'))
+  assert.equal(fixParsed.kind, 'structured')
+  assert.equal(fixParsed.reply, '已修复并部署测试环境，麻烦复测下，有问题随时反馈。')
+  assert.match(fixParsed.internal, /Export\.vue/)
+})
+
+test('analyzeTranscript falls back to last assistant entry when requestId fell out of window and allowTailFallback is enabled', () => {
+  const transcript = {
+    state: 'done',
+    entries: [
+      { kind: 'message', role: 'user', text: '后续追问' },
+      { kind: 'message', role: 'assistant', text: '收敛后的最终回复' }
+    ]
+  }
+  assert.equal(analyzeTranscript(transcript, 'missing-req', null).answer, null)
+  const fallback = analyzeTranscript(transcript, 'missing-req', null, { allowTailFallback: true })
+  assert.equal(fallback.answer, '收敛后的最终回复')
+  assert.equal(fallback.manual, true)
+  assert.equal(fallback.fallback, true)
+
+  const working = analyzeTranscript({ ...transcript, state: 'working' }, 'missing-req', null, { allowTailFallback: true })
+  assert.equal(working.answer, null)
+})
+
+test('buildFixChatTitle extracts Jira key from internalNotes and strips image mediaId noise', () => {
+  assert.equal(
+    buildFixChatTitle({
+      senderName: 'Celin Zhang 张明婷',
+      ruleName: '测试反馈 · Bug 排查',
+      question: '[图片消息](mediaId=@lQLPJx1234)',
+      answer: '已定位到问题（离职原因列表更新时间列取值错误），这边安排处理。',
+      internalNotes: '- 关联任务：DHRVI-2141\n- 疑似根因：列表取了 create_time 而非 update_time'
+    }),
+    'DHRVI-2141 列表取了 create_time 而非 update_time'
+  )
+  assert.equal(
+    buildFixChatTitle({
+      issueKeys: ['DHRVI-2118'],
+      question: 'bug 保存报错 DHRVI-2118',
+      answer: '已定位到问题，这边安排处理。'
+    }),
+    'DHRVI-2118 bug 保存报错'
+  )
+  assert.equal(
+    buildFixChatTitle({
+      senderName: 'Double Fu',
+      question: '[图片消息](mediaId=@img1) 导出列表为空',
+      answer: '已定位到问题'
+    }),
+    '导出列表为空'
+  )
+  assert.equal(
+    buildFixChatTitle({
+      question: '[图片消息](mediaId=@img1)',
+      internalNotes: '- 关联任务：DHRVI-1000\n- 疑似根因：旧结论',
+      syncedNotes: '- 关联任务：DHRVI-2099\n- 疑似根因：实际是前端自适应列宽配置缺失'
+    }),
+    'DHRVI-2099 实际是前端自适应列宽配置缺失'
+  )
+})
+
+test('analyzeTranscript stops at the next bridge request boundary in shared topic chats', () => {
+  const transcript = {
+    state: 'working',
+    entries: [
+      { kind: 'message', role: 'user', text: 'q1 [Reply: msg req-1]' },
+      { kind: 'message', role: 'assistant', text: '初始判断' },
+      { kind: 'message', role: 'user', text: 'owner 手动追问：再核实下' },
+      { kind: 'message', role: 'assistant', text: '讨论后纠正为 DHRVI-2099' },
+      { kind: 'message', role: 'user', text: 'q2 [Reply: msg req-2]' },
+      { kind: 'message', role: 'assistant', text: '第二条消息的回复' }
+    ]
+  }
+  const res = analyzeTranscript(transcript, 'req-1', null)
+  assert.equal(res.answer, '讨论后纠正为 DHRVI-2099')
+  assert.equal(res.manual, true)
+})
+
+test('aiReplyPrefix defaults, validates, formats replies and blocks loopbacks', () => {
+  const defaultCfg = validateConfig({ ...defaults, profile: 'corp:user', rules: [rule] })
+  assert.equal(defaultCfg.aiReplyPrefix, AI_REPLY_PREFIX)
+  assert.equal(resolveAiReplyPrefix(defaultCfg), AI_REPLY_PREFIX)
+  assert.equal(formatAiReply('正文', defaultCfg.aiReplyPrefix), `${AI_REPLY_PREFIX}\n正文`)
+
+  const customCfg = validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: '  [AI助手]  ', rules: [rule] })
+  assert.equal(customCfg.aiReplyPrefix, '[AI助手]')
+  assert.equal(formatAiReply('正文', customCfg.aiReplyPrefix), '[AI助手]\n正文')
+  assert.equal(isAiReplyContent('[AI助手]\n你好', customCfg.aiReplyPrefix), true)
+  assert.equal(evaluateEvent(rule, { ...event, content: '[AI助手]\n#ai hello' }, { aiReplyPrefix: customCfg.aiReplyPrefix }).reason, 'ai-tag')
+
+  const emptyCfg = validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: '   ', rules: [rule] })
+  assert.equal(emptyCfg.aiReplyPrefix, '')
+  assert.equal(formatAiReply('正文', emptyCfg.aiReplyPrefix), '正文')
+  assert.equal(isAiReplyContent('正文', emptyCfg.aiReplyPrefix), false)
+
+  assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: 'x'.repeat(MAX_AI_REPLY_PREFIX_CHARS + 1), rules: [rule] }))
+  assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: 'a\nb', rules: [rule] }))
 })

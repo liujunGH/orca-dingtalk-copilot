@@ -32,7 +32,7 @@ orca plugin validate . --json
 
 ## 自建目录
 
-提交后运行 `orca plugin release-entry .`，用真实输出创建 `orca-catalog.json`；不能伪造 commit/contentHash。身份为 `仓库所有者.dingtalk-personal-copilot`，清单不预填 `publisher`。验证目录后分享 Git URL。
+提交后运行 `orca plugin release-entry .`，用真实输出创建 `orca-catalog.json`；不能伪造 commit/contentHash。身份为 `仓库所有者.dingtalk-copilot-direct`，清单不预填 `publisher`。验证目录后分享 Git URL。
 
 ## 卸载
 

@@ -1,4 +1,11 @@
-# 钉钉个人副驾驶
+# 钉钉个人副驾驶（直达定制版）
+
+> **定制版说明（Fork）**：本仓库是 [wds980312/orca-dingtalk-copilot](https://github.com/wds980312/orca-dingtalk-copilot) 的独立定制版（插件 ID `dingtalk-copilot-direct`，本机 dev 加载后为 `local.dingtalk-copilot-direct`，版本 `0.2.0-custom.1`），基于上游 v0.1.8（`bc499f7e`）合并定制，保留上游 LICENSE 与作者署名。
+>
+> - **我们的使用场景**：规则命中后以 `exec` 模式直达指定 Orca Bot 会话（`targetChatId`），由 Bot 自主处理并回复或分诊，不走人工逐条审核面板；提供原子规则管理（`bridge.listRules` / `bridge.upsertRule` / `bridge.removeRule`）与 `expiresAt` 到期自动停用；支持休眠唤醒重连、断线退避与低频探活自愈；兼容 Windows 子进程隐藏窗口与批处理调用。
+> - **本次合入的上游能力（v0.1.7 / v0.1.8）**：`excludeWords` 排除词过滤、`[[NO_REPLY]]` / `[[REPLY]]` 协议与内部标记防泄漏、双段回复、Bug 修复交接流（`bridge.handoffFix` 等）、回复后同步（post-reply sync）、纠正回复（correction reply）、自定义 `aiReplyPrefix`、`analyzeTranscript` 跨请求读取边界防护。
+> - **与上游路线差异**：上游主打人工审核面板 + Bug 修复交接工作流；本定制版主打规则直达 Bot 会话自治 + 长稳监听自愈。两者可独立共存（插件 ID 不同），定位不同。
+> - **分发与维护**：独立定制版分发，暂不注册 Orca 社区插件目录；上游 PR #2（`feat/direct-chat-and-atomic-rules`，head `4ba6839`）原样保留，不催促、不强推、不更新。上游版权归 wds980312 及贡献者所有，MIT 许可；本 Fork 定制改动同样以 MIT 发布。详见 [FORK-NOTES.md](FORK-NOTES.md)。
 
 免费的非官方 Orca 插件。用已登录的钉钉官方 `dws` 监听个人消息，将匹配规则的文字交给本机 Orca Bot，再以你的个人身份引用回复。每条回复含 `【AI助手回复，非本人】` 和 AI 角标。
 

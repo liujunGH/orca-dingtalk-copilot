@@ -3,7 +3,7 @@ export type SessionMode = 'continuous' | 'topic' | 'single'
 export type MatchMode = 'prefix' | 'contains' | 'regex'
 export type Rule = {
   id: string; name: string; enabled: boolean; kind: RuleKind
-  targets: string[]; bot: string; prefix: string; allowedSenders: string
+  targets: string[]; bot: string; prefix: string; excludeWords?: string; allowedSenders: string
   mode: 'review' | 'auto' | 'exec'; sessionMode: SessionMode; matchMode: MatchMode; replyPrompt: string
   targetChatId?: string; expiresAt?: string
 }
@@ -27,7 +27,9 @@ export type Config = {
   timeoutSeconds: number; rules: Rule[]; labels?: Record<string, string>
   notifyReview?: boolean; notifyAlerts?: boolean; autoStart?: boolean
   autoCooldownSeconds?: number; autoDailyLimit?: number; autoAckReaction?: boolean
+  aiReplyPrefix?: string
 }
+export type FixStatus = 'none' | 'dismissed' | 'working' | 'ready' | 'sent' | 'failed'
 export type Job = {
   id: string; ruleId: string; ruleName: string; bot: string; profile: string
   conversation: string; sender: string; message: string; question: string
@@ -37,8 +39,16 @@ export type Job = {
   auto?: boolean; autoHeld?: 'cooldown' | 'daily-limit'; execOnly?: boolean; manualTrigger?: boolean
   sourceMessageIds?: string[]; mediaRefs?: MediaRef[]
   mediaFiles?: string[]; mediaErrors?: string[]
-  requestId?: string; manualInterjection?: boolean; reviewNote?: string
+  requestId?: string; manualInterjection?: boolean; reviewNote?: string; skipReason?: string
   issueKeys?: string[]; quotedMessageId?: string; quotedText?: string; replyMessageId?: string
+  internalNotes?: string
+  syncedNotes?: string; syncedAt?: string
+  correctionStatus?: 'draft' | 'sent' | 'failed'; correctionAnswer?: string
+  correctionNote?: string; correctionError?: string
+  correctionReplyMessageId?: string; correctionSeq?: number
+  fixStatus?: FixStatus; fixSessionChat?: string; fixRequestId?: string
+  fixAnswer?: string; fixInternal?: string; fixError?: string
+  fixReplyMessageId?: string; fixStartedAt?: string
 }
 export type JobCounts = {
   review: number; unknown: number; active: number; total: number
@@ -95,6 +105,12 @@ declare module 'orca' {
     'bridge.cancelJob': { input: { id: string }; output: Snapshot }
     'bridge.retryJob': { input: { id: string }; output: Snapshot }
     'bridge.syncResult': { input: { id: string }; output: Snapshot }
+    'bridge.sendCorrectionReply': { input: { id: string; answer: string }; output: Snapshot }
+    'bridge.handoffFix': { input: { id: string; note?: string }; output: Snapshot }
+    'bridge.dismissFix': { input: { id: string }; output: Snapshot }
+    'bridge.syncFix': { input: { id: string }; output: Snapshot }
+    'bridge.sendFixReply': { input: { id: string; answer: string }; output: Snapshot }
+    'bridge.cancelFix': { input: { id: string }; output: Snapshot }
     'bridge.openChat': { input: { jobId: string }; output: Snapshot }
     'bridge.clearHistory': { input?: { confirm?: boolean }; output: Snapshot }
     'bridge.resetSession': { input: { jobId?: string; all?: boolean }; output: Snapshot }

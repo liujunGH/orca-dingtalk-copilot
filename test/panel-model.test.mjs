@@ -5,7 +5,8 @@ import {
   normalizePrefixText, removePrefix, duplicateRule, validateTriggerRegex, validateRuleDraft,
   profileWarning, scopeCategory, switchScopeCategory, switchScopeTargetMode,
   formatJobMeta, canResetJobSession, diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId,
-  normalizeTargetChatId, isValidIsoTimestamp
+  normalizeTargetChatId, isValidIsoTimestamp,
+  parseExcludeWords, normalizeExcludeWordsText, removeExcludeWord, MAX_EXCLUDE_WORDS, MAX_EXCLUDE_WORDS_CHARS
 } from '../panel/model.mjs'
 
 const rules = ['a', 'b', 'c', 'd'].map(id => ({ id, name: id, enabled: true, targets: [id], allowedSenders: '' }))
@@ -361,4 +362,26 @@ test('diagnostic manual trigger labels explain bot, action and default rule', ()
   assert.equal(defaultDiagnosticRuleId({ suggestedRuleId: 'gone' }, [exec, auto]), 'auto')
   assert.equal(defaultDiagnosticRuleId({}, [exec]), 'exec')
   assert.equal(defaultDiagnosticRuleId({}, []), '')
+})
+
+
+test('excludeWords helpers preserve 顿号, dedupe and validate limits', () => {
+  assert.equal(MAX_EXCLUDE_WORDS, 20)
+  assert.equal(MAX_EXCLUDE_WORDS_CHARS, 512)
+  assert.deepEqual(parseExcludeWords('测试用例已上传、可开始开发, 已验证通过；已关闭，done, DONE'), [
+    '测试用例已上传、可开始开发', '已验证通过', '已关闭', 'done'
+  ])
+  assert.equal(normalizeExcludeWordsText('已验证通过，, 已关闭; 已验证通过'), '已验证通过, 已关闭')
+  assert.equal(removeExcludeWord('已验证通过, 已关闭', 0), '已关闭')
+  assert.equal(removeExcludeWord('已验证通过, 已关闭', 9), '已验证通过, 已关闭')
+
+  const base = { id: 'r', name: '规则', enabled: true, bot: 'Bot', kind: 'direct', targets: ['u'], prefix: 'bug' }
+  assert.deepEqual(validateRuleDraft(base), [])
+  assert.deepEqual(validateRuleDraft({ ...base, excludeWords: '测试用例已上传、可开始开发' }), [])
+  assert.match(validateRuleDraft({ ...base, excludeWords: 'a'.repeat(MAX_EXCLUDE_WORDS_CHARS + 1) }).join('\n'), /排除词过长/)
+  const many = Array.from({ length: MAX_EXCLUDE_WORDS + 1 }, (_, i) => `词${i}`).join(',')
+  assert.match(validateRuleDraft({ ...base, excludeWords: many }).join('\n'), /排除词最多/)
+  const copy = duplicateRule({ ...base, excludeWords: '已关闭, 已验证通过' }, 'r2')
+  assert.equal(copy.excludeWords, '已关闭, 已验证通过')
+  assert.equal(copy.enabled, false)
 })

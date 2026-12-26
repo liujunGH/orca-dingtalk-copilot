@@ -45,7 +45,24 @@ export function parsePrefixes(value) {
   return output
 }
 
+export function parseExcludeWords(value) {
+  if (typeof value !== 'string') return []
+  const seen = new Set()
+  const output = []
+  for (const part of value.split(/[,，;；]+/)) {
+    const word = part.trim()
+    if (!word) continue
+    const key = word.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    output.push(word)
+  }
+  return output
+}
+
 export const MAX_PREFIXES = 20
+export const MAX_EXCLUDE_WORDS = 20
+export const MAX_EXCLUDE_WORDS_CHARS = 512
 export const MAX_TARGETS = 20
 export const MAX_REPLY_PROMPT_CHARS = 1000
 const AI_REPLY_PREFIX = '【AI助手回复，非本人】'
@@ -106,6 +123,14 @@ export function normalizePrefixText(value) {
 
 export function removePrefix(value, index) {
   return parsePrefixes(value).filter((_, position) => position !== index).join(', ')
+}
+
+export function normalizeExcludeWordsText(value) {
+  return parseExcludeWords(value).join(', ')
+}
+
+export function removeExcludeWord(value, index) {
+  return parseExcludeWords(value).filter((_, position) => position !== index).join(', ')
 }
 
 export function duplicateRule(rule, newId) {
@@ -214,6 +239,14 @@ export function validateRuleDraft(rule) {
     if (rawPrefix.trim().startsWith(AI_REPLY_PREFIX) || prefixes.some(trigger => trigger.startsWith(AI_REPLY_PREFIX))) {
       issues.push('触发前缀不能使用 AI 回复标记。')
     }
+  }
+  const rawExcludeWords = String(rule.excludeWords || '')
+  const excludeWords = parseExcludeWords(rawExcludeWords)
+  if (rawExcludeWords.length > MAX_EXCLUDE_WORDS_CHARS) {
+    issues.push(`排除词过长（最多 ${MAX_EXCLUDE_WORDS_CHARS} 字）。`)
+  }
+  if (excludeWords.length > MAX_EXCLUDE_WORDS) {
+    issues.push(`排除词最多 ${MAX_EXCLUDE_WORDS} 个（当前 ${excludeWords.length} 个）。`)
   }
   if (String(rule.replyPrompt || '').length > MAX_REPLY_PROMPT_CHARS) {
     issues.push(`回复要求不能超过 ${MAX_REPLY_PROMPT_CHARS} 字。`)
