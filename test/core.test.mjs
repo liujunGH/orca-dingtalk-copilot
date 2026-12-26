@@ -16,6 +16,7 @@ import {
   diagnoseUnmatchedEvent, TOPIC_SESSION_WINDOW_MS, REJECTION_REASON_LABELS,
   eventSafetyReason, manualTriggerQuestion, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_PAYLOAD_BYTES,
   NO_REPLY_MARKER, MAX_EXCLUDE_WORDS, MAX_EXCLUDE_WORDS_CHARS,
+  AI_REPLY_PREFIX, MAX_AI_REPLY_PREFIX_CHARS, resolveAiReplyPrefix, formatAiReply, isAiReplyContent,
   parseExcludeWords, findExcludedWord, containsInternalMarker, containsNoReplyMarker,
   parseNoReplyDirective, parseReplyEnvelope, parseFixReplyEnvelope, buildFixChatTitle
 } from '../src/core.mjs'
@@ -1024,4 +1025,50 @@ test('buildFixChatTitle extracts Jira key from internalNotes and strips image me
     }),
     '导出列表为空'
   )
+  assert.equal(
+    buildFixChatTitle({
+      question: '[图片消息](mediaId=@img1)',
+      internalNotes: '- 关联任务：DHRVI-1000\n- 疑似根因：旧结论',
+      syncedNotes: '- 关联任务：DHRVI-2099\n- 疑似根因：实际是前端自适应列宽配置缺失'
+    }),
+    'DHRVI-2099 实际是前端自适应列宽配置缺失'
+  )
+})
+
+test('analyzeTranscript stops at the next bridge request boundary in shared topic chats', () => {
+  const transcript = {
+    state: 'working',
+    entries: [
+      { kind: 'message', role: 'user', text: 'q1 [Reply: msg req-1]' },
+      { kind: 'message', role: 'assistant', text: '初始判断' },
+      { kind: 'message', role: 'user', text: 'owner 手动追问：再核实下' },
+      { kind: 'message', role: 'assistant', text: '讨论后纠正为 DHRVI-2099' },
+      { kind: 'message', role: 'user', text: 'q2 [Reply: msg req-2]' },
+      { kind: 'message', role: 'assistant', text: '第二条消息的回复' }
+    ]
+  }
+  const res = analyzeTranscript(transcript, 'req-1', null)
+  assert.equal(res.answer, '讨论后纠正为 DHRVI-2099')
+  assert.equal(res.manual, true)
+})
+
+test('aiReplyPrefix defaults, validates, formats replies and blocks loopbacks', () => {
+  const defaultCfg = validateConfig({ ...defaults, profile: 'corp:user', rules: [rule] })
+  assert.equal(defaultCfg.aiReplyPrefix, AI_REPLY_PREFIX)
+  assert.equal(resolveAiReplyPrefix(defaultCfg), AI_REPLY_PREFIX)
+  assert.equal(formatAiReply('正文', defaultCfg.aiReplyPrefix), `${AI_REPLY_PREFIX}\n正文`)
+
+  const customCfg = validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: '  [AI助手]  ', rules: [rule] })
+  assert.equal(customCfg.aiReplyPrefix, '[AI助手]')
+  assert.equal(formatAiReply('正文', customCfg.aiReplyPrefix), '[AI助手]\n正文')
+  assert.equal(isAiReplyContent('[AI助手]\n你好', customCfg.aiReplyPrefix), true)
+  assert.equal(evaluateEvent(rule, { ...event, content: '[AI助手]\n#ai hello' }, { aiReplyPrefix: customCfg.aiReplyPrefix }).reason, 'ai-tag')
+
+  const emptyCfg = validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: '   ', rules: [rule] })
+  assert.equal(emptyCfg.aiReplyPrefix, '')
+  assert.equal(formatAiReply('正文', emptyCfg.aiReplyPrefix), '正文')
+  assert.equal(isAiReplyContent('正文', emptyCfg.aiReplyPrefix), false)
+
+  assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: 'x'.repeat(MAX_AI_REPLY_PREFIX_CHARS + 1), rules: [rule] }))
+  assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: 'a\nb', rules: [rule] }))
 })

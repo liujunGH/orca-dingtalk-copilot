@@ -50,9 +50,20 @@ let stageTimer, timeoutText = null, settingTexts = {}, saveNotice = ''
 let lastDeleted = null, confirmIgnoreAll = false, editorStateUpdater = null
 let openDiagnostics = false
 let diagnosticTrigger = null, triggerNotice = null
-const profileDrafts = new Map(), answers = new Map(), fixAnswers = new Map(), manualReplies = new Map()
-const manualComposeJobs = new Set()
+const profileDrafts = new Map(), answers = new Map(), fixAnswers = new Map(), manualReplies = new Map(), correctionAnswers = new Map()
+const manualComposeJobs = new Set(), correctionComposeJobs = new Set()
 const clone = value => structuredClone(value)
+
+const DEFAULT_AI_REPLY_PREFIX = '【AI助手回复，非本人】'
+function currentAiReplyPrefix() {
+  if (typeof draft?.aiReplyPrefix === 'string') return draft.aiReplyPrefix.trim()
+  if (typeof state?.config?.aiReplyPrefix === 'string') return state.config.aiReplyPrefix.trim()
+  return DEFAULT_AI_REPLY_PREFIX
+}
+function aiPrefixHint(suffix = '') {
+  const prefix = currentAiReplyPrefix()
+  return prefix ? `发送时自动加上「${prefix}」前缀${suffix}` : `发送时不加 AI 前缀（直接发送正文）${suffix}`
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag)
@@ -1010,7 +1021,11 @@ function renderEditor() {
     select('回复方式', rule.mode, [{ value: 'review', label: '先起草，审核后发送' }, { value: 'auto', label: '自动以本人身份回复' }, { value: 'exec', label: '仅交给 Bot 执行，不回钉钉' }], mode => { patch({ mode }); renderEditor() }),
     el('p', { class: 'small muted' }, '权限边界：审核只控制是否通过你的钉钉身份发送；Bot 能读写哪些文件、工具和数据库由 Orca 中该 Bot 的配置决定，请确认 Bot 本身为只读或已受控。')
   )
-  if (rule.mode === 'auto') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 答案将直接以你的身份发送（带“AI助手回复，非本人”标记）。冷却时间与每日上限可在“设置 → 自动回复保护”中配置：冷却按“规则 + 钉钉会话”计时，每日上限按账号当天所有自动规则合计；触发保护时消息会转为待审核，不会自动发送。'))
+  if (rule.mode === 'auto') {
+    const prefix = currentAiReplyPrefix()
+    const tagNote = prefix ? `（带“${prefix}”标记）` : '（不带 AI 前缀标记）'
+    form.append(el('p', { class: 'notice' }, `保存并启动后，Bot 答案将直接以你的身份发送${tagNote}。冷却时间与每日上限可在“设置 → 自动回复保护”中配置：冷却按“规则 + 钉钉会话”计时，每日上限按账号当天所有自动规则合计；触发保护时消息会转为待审核，不会自动发送。`))
+  }
   if (rule.mode === 'exec') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 会直接执行任务；插件不会向钉钉发送任何回复，也不贴「收到」表情。任务完成后在消息列表标为“已执行”，可查看 Bot 输出但不会发送；Bot 的本机工具权限仍由 Orca 中该 Bot 的配置决定。'))
   form.append(disclosure('高级：会话与回复要求',
     select('会话模式', rule.sessionMode, [{ value: 'continuous', label: '连续对话' }, { value: 'topic', label: '按话题分组' }, { value: 'single', label: '每次独立' }], sessionMode => patch({ sessionMode })),
@@ -1341,7 +1356,7 @@ function renderJobs() {
         el('div', { class: 'msg-block msg-answer msg-draft' },
           el('div', { class: 'msg-head' }, el('span', { class: 'msg-label' }, '回复'), charCount),
           answer,
-          el('p', { class: 'small muted ai-hint' }, '发送时自动加上「AI助手回复，非本人」前缀；⌘/Ctrl + Enter 发送')),
+          el('p', { class: 'small muted ai-hint' }, aiPrefixHint('；⌘/Ctrl + Enter 发送'))),
         row(send, regenerate, syncLatest, ignore)
       )
     } else if (job.status === 'skipped') {
@@ -1354,6 +1369,55 @@ function renderJobs() {
       item.append(el('details', { class: 'internal-notes' },
         el('summary', {}, '内部排查依据（仅自己可见，不发往钉钉）'),
         el('pre', { class: 'internal-notes-body' }, job.internalNotes)))
+    }
+    if (job.syncedNotes && job.syncedNotes !== job.internalNotes) {
+      item.append(el('details', { class: 'internal-notes' },
+        el('summary', {}, '讨论后最新结论（仅自己可见，转交修复将自动带上）'),
+        el('pre', { class: 'internal-notes-body' }, job.syncedNotes)))
+    }
+
+    const canCorrectSent = job.status === 'sent' && !job.simulated && !job.execOnly
+    const showCorrectionEditor = canCorrectSent && correctionComposeJobs.has(job.id)
+    if (canCorrectSent && job.correctionStatus === 'sent' && !showCorrectionEditor) {
+      item.append(el('div', { class: 'fix-panel fix-sent' },
+        el('div', { class: 'row between' }, text('已补发更正回复', 'badge status-ok')),
+        job.correctionAnswer ? messageBlock('更正回复', job.correctionAnswer, 'answer') : null))
+    }
+    if (canCorrectSent && job.correctionStatus === 'failed' && job.correctionError && !showCorrectionEditor) {
+      item.append(el('div', { class: 'job-error' }, el('strong', {}, '更正发送失败'), el('div', {}, job.correctionError)))
+    }
+    if (showCorrectionEditor) {
+      const corrBox = el('textarea', {
+        rows: 3, value: correctionAnswers.get(job.id) ?? job.correctionAnswer ?? '', maxLength: 16000,
+        placeholder: '输入要补发给原监控人的更正内容…',
+        'aria-label': `补发更正：${job.senderName || job.ruleName}`
+      })
+      const corrCount = text(`${corrBox.value.length}/16000`, 'small muted char-count')
+      const sendCorr = button('发送更正回复', () => {
+        correctionComposeJobs.delete(job.id)
+        correctionAnswers.delete(job.id)
+        run('bridge.sendCorrectionReply', { id: job.id, answer: corrBox.value })
+      }, {
+        class: 'primary btn-sm',
+        disabled: !corrBox.value.trim(),
+        title: '以原钉钉会话引用原消息补发一条更正回复'
+      })
+      corrBox.addEventListener('input', () => {
+        correctionAnswers.set(job.id, corrBox.value)
+        sendCorr.disabled = !corrBox.value.trim()
+        corrCount.textContent = `${corrBox.value.length}/16000`
+      })
+      const closeCorr = button('收起', () => {
+        correctionComposeJobs.delete(job.id)
+        renderMessages()
+      }, { class: 'btn-sm' })
+      item.append(el('div', { class: 'fix-panel' },
+        job.correctionError ? el('div', { class: 'job-error' }, el('strong', {}, '更正发送失败'), el('div', {}, job.correctionError)) : null,
+        job.correctionNote ? el('p', { class: 'small muted' }, job.correctionNote) : null,
+        el('div', { class: 'msg-head' }, el('span', { class: 'msg-label' }, '补发更正回复'), corrCount),
+        corrBox,
+        el('p', { class: 'small muted ai-hint' }, aiPrefixHint('，不影响原回复记录')),
+        row(sendCorr, closeCorr)))
     }
 
     const canManualComposeUnknown = job.status === 'unknown' && !job.execOnly && !['send', 'storage'].includes(job.errorStage) && !job.auto
@@ -1383,7 +1447,7 @@ function renderJobs() {
         el('div', { class: 'msg-block msg-answer msg-draft' },
           el('div', { class: 'msg-head' }, el('span', { class: 'msg-label' }, '手写回复'), charCount),
           manualBox,
-          el('p', { class: 'small muted ai-hint' }, '发送时自动加上「AI助手回复，非本人」前缀，并解除会话占用')),
+          el('p', { class: 'small muted ai-hint' }, aiPrefixHint('，并解除会话占用'))),
         row(sendManual, closeManual)
       )
     }
@@ -1407,6 +1471,35 @@ function renderJobs() {
       }))
     }
     if (job.status === 'unknown') actions.push(button('解除待确认', () => run('bridge.dismissUnknown', { id: job.id }), { class: 'btn-sm' }))
+    if (canCorrectSent && (job.sessionChat || job.requestId)) {
+      actions.push(button('同步最新结论', () => action(async () => {
+        correctionAnswers.delete(job.id)
+        const next = await api.request('bridge.syncResult', { id: job.id })
+        acceptSnapshot(next)
+        const updated = (next?.jobs || []).find(entry => entry.id === job.id)
+        if (updated?.correctionStatus === 'draft') correctionComposeJobs.add(job.id)
+        await loadHistory(true); renderMessages()
+      }), {
+        class: 'btn-sm',
+        title: '从 Orca 原会话拉取讨论后的最新回复与结论（不自动发钉钉，转交修复将自动带上）'
+      }))
+    }
+    if (canCorrectSent && !showCorrectionEditor) {
+      const corrLabel = job.correctionStatus === 'sent'
+        ? '再次补发更正'
+        : job.correctionStatus === 'failed'
+          ? '重试补发更正'
+          : job.correctionStatus === 'draft'
+            ? '展开更正草稿'
+            : '补发更正'
+      actions.push(button(corrLabel, () => {
+        correctionComposeJobs.add(job.id)
+        renderMessages()
+      }, {
+        class: 'btn-sm',
+        title: '原回复发送后如需对外纠正，可补发一条更正消息'
+      }))
+    }
     if (actions.length) item.append(row(...actions))
 
     const canFixWorkflow = !job.simulated && !job.execOnly && ['review', 'sent'].includes(job.status)
@@ -1604,6 +1697,14 @@ function renderSettings() {
       settingCheck('待审核桌面通知', 'notifyReview', '关闭后仅面板内显示待审核任务，可避免与 Orca Bot 完成通知重复弹两条。'),
       settingCheck('异常与断线提醒', 'notifyAlerts', '监听连续失败或自动重连耗尽时发送桌面提醒。'),
       settingCheck('Orca 启动时自动恢复监听', 'autoStart', '默认关闭；开启后打开 Orca 会自动连接已启用规则的监听范围。', false)
+    ),
+    card(
+      el('h3', {}, '回复前缀'),
+      input('AI 回复前缀（留空则不加前缀）', draft.aiReplyPrefix ?? DEFAULT_AI_REPLY_PREFIX, value => change({ aiReplyPrefix: value }), {
+        maxLength: 64,
+        placeholder: `默认：${DEFAULT_AI_REPLY_PREFIX}`
+      }),
+      el('p', { class: 'small muted' }, `自动回复、人工确认、补发更正与复测通知发送到钉钉时，都会在正文第一行加上该前缀（默认「${DEFAULT_AI_REPLY_PREFIX}」）；留空则直接发送正文。`)
     ),
     card(
       el('h3', {}, '自动回复保护'),

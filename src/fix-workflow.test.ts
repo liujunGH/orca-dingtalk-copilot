@@ -208,7 +208,7 @@ test('syncResult works on review jobs with out-of-window fallback, and approve w
         id: 'unk-manual', ruleId: 'r1', ruleName: '测试反馈 · Bug 排查', bot: '测试问题排查',
         profile: 'corp:user', conversation: 'cid', sender: 'alice', message: 'm-unk',
         question: 'bug2', answer: '', status: 'unknown', errorStage: 'timeout',
-        createdAt: '2026-12-25T01:01:00.000Z', sessionChat: 'triage-chat-1', requestId: 'req-unk'
+        createdAt: '2026-12-25T01:01:00.000Z', sessionChat: 'triage-chat-2', requestId: 'req-unk'
       }
     }
   })
@@ -310,6 +310,139 @@ test('fix handoff enforces serial lock, syncs [[FIX_REPLY]], and delivers fix re
     // Job B can dismiss fix cleanly.
     const dismissed: any = await worker.request('bridge.dismissFix', { id: 'job-b' })
     assert.equal(dismissed.jobs.find((item: any) => item.id === 'job-b').fixStatus, 'dismissed')
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('sent jobs sync latest bot discussion without altering status, handoffFix refreshes latest notes and blocks while working, and sendCorrectionReply uses distinct idempotency key', async () => {
+  const { directory, binary } = await createWorkflowFixture()
+  await writeFile(binary + '.triage-transcript', JSON.stringify({
+    state: 'working',
+    entries: [
+      { kind: 'message', role: 'user', text: 'q [Reply: msg req-sent]' },
+      { kind: 'message', role: 'assistant', text: '初版排查结论' },
+      { kind: 'message', role: 'user', text: 'owner：不对，再核对下 DHRVI-2099' }
+    ]
+  }))
+  const host = mockHost({
+    storage: {
+      config: makeConfig(binary, [makeRule({ mode: 'auto' })]),
+      'state.v2': { v: 2, jobIds: ['sent-1'], seenChunks: 0, seenCount: 0, sessions: {} },
+      'job.sent-1': {
+        id: 'sent-1', ruleId: 'r1', ruleName: '测试反馈 · Bug 排查', bot: '测试问题排查',
+        profile: 'corp:user', conversation: 'cid', sender: 'alice', senderName: 'Celin Zhang',
+        message: 'm-sent-1', question: '[图片消息](mediaId=@img1)',
+        answer: '初版对外回复', internalNotes: '初版内部排查：误判为数据问题',
+        auto: true, status: 'sent', createdAt: '2026-12-25T02:00:00.000Z',
+        sessionChat: 'triage-chat-1', requestId: 'req-sent'
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    // 1. handoffFix must block while triage session is still working.
+    await assert.rejects(
+      worker.request('bridge.handoffFix', { id: 'sent-1' }),
+      /仍在回复中/
+    )
+
+    // 2. Plain-text discussion finish: syncResult updates syncedNotes without overwriting original internalNotes, answer, or status.
+    await writeFile(binary + '.triage-transcript', JSON.stringify({
+      state: 'done',
+      entries: [
+        { kind: 'message', role: 'user', text: 'q [Reply: msg req-sent]' },
+        { kind: 'message', role: 'assistant', text: '初版排查结论' },
+        { kind: 'message', role: 'user', text: 'owner：不对，再核对下 DHRVI-2099' },
+        { kind: 'message', role: 'assistant', text: '已核对：实际关联 DHRVI-2099，原因是前端未配置自适应列宽。' }
+      ]
+    }))
+    const syncedPlain: any = await worker.request('bridge.syncResult', { id: 'sent-1' })
+    const job1 = syncedPlain.jobs.find((item: any) => item.id === 'sent-1')
+    assert.equal(job1.status, 'sent')
+    assert.equal(job1.answer, '初版对外回复')
+    assert.equal(job1.internalNotes, '初版内部排查：误判为数据问题')
+    assert.match(job1.syncedNotes, /DHRVI-2099/)
+    assert.equal(job1.correctionAnswer, undefined)
+
+    // 3. Structured [[REPLY]] discussion finish: populates correctionAnswer draft as well.
+    await writeFile(binary + '.triage-transcript', JSON.stringify({
+      state: 'done',
+      entries: [
+        { kind: 'message', role: 'user', text: 'q [Reply: msg req-sent]' },
+        { kind: 'message', role: 'user', text: 'owner：请给个更正回复' },
+        { kind: 'message', role: 'assistant', text: '[[REPLY]]\n更正下：已确认是前端列宽配置问题，这边安排处理。\n[[/REPLY]]\n\n【内部排查】\n- 关联任务：DHRVI-2099\n- 疑似根因：前端列宽固定百分比' }
+      ]
+    }))
+    const syncedStructured: any = await worker.request('bridge.syncResult', { id: 'sent-1' })
+    const job2 = syncedStructured.jobs.find((item: any) => item.id === 'sent-1')
+    assert.equal(job2.status, 'sent')
+    assert.equal(job2.correctionStatus, 'draft')
+    assert.equal(job2.correctionAnswer, '更正下：已确认是前端列宽配置问题，这边安排处理。')
+    assert.match(job2.syncedNotes, /前端列宽固定百分比/)
+
+    // 4. sendCorrectionReply delivers with a distinct idempotency key and preserves initial answer.
+    const corrected: any = await worker.request('bridge.sendCorrectionReply', { id: 'sent-1', answer: job2.correctionAnswer })
+    const job3 = corrected.jobs.find((item: any) => item.id === 'sent-1')
+    assert.equal(job3.status, 'sent')
+    assert.equal(job3.answer, '初版对外回复')
+    assert.equal(job3.correctionStatus, 'sent')
+    assert.equal(job3.correctionSeq, 1)
+    const replyLog = await fileText(binary + '.reply')
+    const parsedReply = JSON.parse(replyLog.trim().split('\n').pop() || '{}')
+    const keyIdx = parsedReply.args.indexOf('--idempotency-key')
+    assert.ok(keyIdx >= 0 && parsedReply.args[keyIdx + 1] !== 'sent-1', '更正回复必须使用独立幂等键')
+
+    // 5. Even without prior manual sync, handoffFix refreshes triage transcript and uses latest notes + DHRVI-2101 in handoff & title.
+    await writeFile(binary + '.triage-transcript', JSON.stringify({
+      state: 'done',
+      entries: [
+        { kind: 'message', role: 'user', text: 'q [Reply: msg req-sent]' },
+        { kind: 'message', role: 'user', text: 'owner：最终定为 DHRVI-2101' },
+        { kind: 'message', role: 'assistant', text: '- 关联任务：DHRVI-2101\n- 疑似根因：证书列表缺少自适应宽度' }
+      ]
+    }))
+    const handed: any = await worker.request('bridge.handoffFix', { id: 'sent-1' })
+    assert.equal(handed.jobs.find((item: any) => item.id === 'sent-1').fixStatus, 'working')
+    const sends = await fileText(binary + '.send')
+    assert.match(sends, /owner 在 Orca 讨论后的最新排查结论/)
+    assert.match(sends, /DHRVI-2101 证书列表缺少自适应宽度/)
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('custom aiReplyPrefix is used when delivering replies and empty prefix sends plain body', async () => {
+  const { directory, binary } = await createWorkflowFixture()
+  const host = mockHost({
+    storage: {
+      config: { ...makeConfig(binary, [makeRule({ mode: 'review' })]), aiReplyPrefix: '【测试助手】' },
+      'state.v2': { v: 2, jobIds: ['rev-prefix', 'rev-empty'], seenChunks: 0, seenCount: 0, sessions: {} },
+      'job.rev-prefix': {
+        id: 'rev-prefix', ruleId: 'r1', ruleName: '测试反馈 · Bug 排查', bot: '测试问题排查',
+        profile: 'corp:user', conversation: 'cid', sender: 'alice', message: 'm-p1',
+        question: 'bug 1', answer: '自定义前缀正文', status: 'review', createdAt: '2026-12-25T03:00:00.000Z'
+      },
+      'job.rev-empty': {
+        id: 'rev-empty', ruleId: 'r1', ruleName: '测试反馈 · Bug 排查', bot: '测试问题排查',
+        profile: 'corp:user', conversation: 'cid', sender: 'alice', message: 'm-p2',
+        question: 'bug 2', answer: '无前缀正文', status: 'review', createdAt: '2026-12-25T03:01:00.000Z'
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('bridge.approve', { id: 'rev-prefix', answer: '自定义前缀正文' })
+    const customLog = JSON.parse((await fileText(binary + '.reply')).trim().split('\n').pop() || '{}')
+    assert.equal(customLog.text, '【测试助手】\n自定义前缀正文')
+
+    const nextCfg = { ...(await worker.request('bridge.state') as any).config, aiReplyPrefix: '' }
+    await worker.request('bridge.save', nextCfg)
+    await worker.request('bridge.approve', { id: 'rev-empty', answer: '无前缀正文' })
+    const emptyLog = JSON.parse((await fileText(binary + '.reply')).trim().split('\n').pop() || '{}')
+    assert.equal(emptyLog.text, '无前缀正文')
   } finally {
     await worker.deactivate()
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })

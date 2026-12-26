@@ -14,6 +14,7 @@ export type Config = {
   timeoutSeconds: number; rules: Rule[]; labels?: Record<string, string>
   notifyReview?: boolean; notifyAlerts?: boolean; autoStart?: boolean
   autoCooldownSeconds?: number; autoDailyLimit?: number; autoAckReaction?: boolean
+  aiReplyPrefix?: string
 }
 export type FixStatus = 'none' | 'dismissed' | 'working' | 'ready' | 'sent' | 'failed'
 export type Job = {
@@ -28,6 +29,10 @@ export type Job = {
   requestId?: string; manualInterjection?: boolean; reviewNote?: string; skipReason?: string
   issueKeys?: string[]; quotedMessageId?: string; quotedText?: string; replyMessageId?: string
   internalNotes?: string
+  syncedNotes?: string; syncedAt?: string
+  correctionStatus?: 'draft' | 'sent' | 'failed'; correctionAnswer?: string
+  correctionNote?: string; correctionError?: string
+  correctionReplyMessageId?: string; correctionSeq?: number
   fixStatus?: FixStatus; fixSessionChat?: string; fixRequestId?: string
   fixAnswer?: string; fixInternal?: string; fixError?: string
   fixReplyMessageId?: string; fixStartedAt?: string
@@ -87,6 +92,7 @@ declare module 'orca' {
     'bridge.cancelJob': { input: { id: string }; output: Snapshot }
     'bridge.retryJob': { input: { id: string }; output: Snapshot }
     'bridge.syncResult': { input: { id: string }; output: Snapshot }
+    'bridge.sendCorrectionReply': { input: { id: string; answer: string }; output: Snapshot }
     'bridge.handoffFix': { input: { id: string; note?: string }; output: Snapshot }
     'bridge.dismissFix': { input: { id: string }; output: Snapshot }
     'bridge.syncFix': { input: { id: string }; output: Snapshot }

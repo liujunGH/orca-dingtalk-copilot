@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 
 export const AI_REPLY_PREFIX = '【AI助手回复，非本人】'
+export const MAX_AI_REPLY_PREFIX_CHARS = 64
 export const NO_REPLY_MARKER = '[[NO_REPLY]]'
 export const MAX_MESSAGE_CHARS = 16000
 export const MAX_REPLY_PROMPT_CHARS = 1000
@@ -283,7 +284,26 @@ export function findExcludedWord(rule, content) {
 export const defaults = {
   profile: '', dwsPath: 'dws', orcaPath: 'orca', timeoutSeconds: 600, rules: [],
   notifyReview: true, notifyAlerts: true, autoStart: false,
-  autoCooldownSeconds: 0, autoDailyLimit: 0, autoAckReaction: true
+  autoCooldownSeconds: 0, autoDailyLimit: 0, autoAckReaction: true,
+  aiReplyPrefix: AI_REPLY_PREFIX
+}
+
+export function resolveAiReplyPrefix(config) {
+  return typeof config?.aiReplyPrefix === 'string' ? config.aiReplyPrefix.trim() : AI_REPLY_PREFIX
+}
+
+export function formatAiReply(answer, prefix = AI_REPLY_PREFIX) {
+  const cleanPrefix = typeof prefix === 'string' ? prefix.trim() : ''
+  return cleanPrefix ? `${cleanPrefix}\n${answer}` : answer
+}
+
+export function isAiReplyContent(content, prefix = AI_REPLY_PREFIX) {
+  if (typeof content !== 'string') return false
+  const trimmed = content.trimStart()
+  if (!trimmed) return false
+  if (trimmed.startsWith(AI_REPLY_PREFIX)) return true
+  const custom = typeof prefix === 'string' ? prefix.trim() : ''
+  return Boolean(custom && trimmed.startsWith(custom))
 }
 
 export function parseIdList(value, maxItems = MAX_TARGETS) {
@@ -437,6 +457,14 @@ export function validateConfig(input) {
   if (!Number.isInteger(config.autoDailyLimit) || config.autoDailyLimit < 0 || config.autoDailyLimit > AUTO_DAILY_LIMIT_MAX) {
     throw new Error(`每日自动发送上限需为 0–${AUTO_DAILY_LIMIT_MAX} 的整数`)
   }
+  const rawAiPrefix = config.aiReplyPrefix === undefined ? AI_REPLY_PREFIX : config.aiReplyPrefix
+  if (typeof rawAiPrefix !== 'string' || /[\0\r\n]/.test(rawAiPrefix)) {
+    throw new Error('配置字段错误：aiReplyPrefix')
+  }
+  const aiReplyPrefix = rawAiPrefix.trim()
+  if (aiReplyPrefix.length > MAX_AI_REPLY_PREFIX_CHARS) {
+    throw new Error(`AI 回复前缀不能超过 ${MAX_AI_REPLY_PREFIX_CHARS} 字`)
+  }
   if (!Array.isArray(config.rules) || config.rules.length > MAX_RULES) throw new Error(`最多 ${MAX_RULES} 条规则`)
   const rules = config.rules.map(normalizedRule)
   const labels = normalizeLabels(config.labels)
@@ -464,6 +492,7 @@ export function validateConfig(input) {
     autoCooldownSeconds: config.autoCooldownSeconds,
     autoDailyLimit: config.autoDailyLimit,
     autoAckReaction: config.autoAckReaction,
+    aiReplyPrefix,
     rules,
     labels
   }
@@ -964,7 +993,7 @@ export function matchContent(rule, content) {
   return { matched: true, question: prefixResult.question, bare: prefixResult.bare }
 }
 
-export function evaluateEvent(rule, event) {
+export function evaluateEvent(rule, event, options = {}) {
   if (!rule?.enabled) return { accepted: null, matched: false, reason: 'disabled' }
   event = normalizeEvent(event)
   if (!event) return { accepted: null, matched: false, reason: 'invalid' }
@@ -972,8 +1001,9 @@ export function evaluateEvent(rule, event) {
     if (typeof event[field] !== 'string' || !event[field].trim()) return { accepted: null, matched: false, reason: 'invalid' }
   }
   const aiFlag = event.messageAiSendFlag
+  const aiReplyPrefix = options?.aiReplyPrefix !== undefined ? options.aiReplyPrefix : AI_REPLY_PREFIX
   if (aiFlag === true || ['dws', 'true', '1'].includes(String(aiFlag ?? '').toLowerCase()) ||
-      event.content.trimStart().startsWith(AI_REPLY_PREFIX)) {
+      isAiReplyContent(event.content, aiReplyPrefix)) {
     return { accepted: null, matched: false, reason: 'ai-tag' }
   }
   const types = {
@@ -1015,15 +1045,16 @@ export function acceptEvent(rule, event) {
   return evaluateEvent(rule, event).accepted
 }
 
-export function eventSafetyReason(input) {
+export function eventSafetyReason(input, options = {}) {
   const event = normalizeEvent(input)
   if (!event) return 'invalid'
   for (const field of ['message_id', 'conversation_id', 'sender_open_dingtalk_id', 'content']) {
     if (typeof event[field] !== 'string' || !event[field].trim()) return 'invalid'
   }
   const aiFlag = event.messageAiSendFlag
+  const aiReplyPrefix = options?.aiReplyPrefix !== undefined ? options.aiReplyPrefix : AI_REPLY_PREFIX
   if (aiFlag === true || ['dws', 'true', '1'].includes(String(aiFlag ?? '').toLowerCase()) ||
-      event.content.trimStart().startsWith(AI_REPLY_PREFIX)) {
+      isAiReplyContent(event.content, aiReplyPrefix)) {
     return 'ai-tag'
   }
   return null
@@ -1361,12 +1392,20 @@ export function buildFixChatTitle(job) {
     seen.add(normalized)
     keys.push(normalized)
   }
-  for (const key of Array.isArray(job?.issueKeys) ? job.issueKeys : []) addKey(key)
-  for (const key of extractIssueKeys(job?.internalNotes, job?.answer, job?.question, job?.quotedText)) addKey(key)
+  const syncedKeys = extractIssueKeys(job?.syncedNotes)
+  if (syncedKeys.length) {
+    for (const key of syncedKeys) addKey(key)
+  } else {
+    for (const key of Array.isArray(job?.issueKeys) ? job.issueKeys : []) addKey(key)
+    for (const key of extractIssueKeys(job?.internalNotes, job?.answer, job?.question, job?.quotedText)) addKey(key)
+  }
 
   let summary = summarizeQuestionForTitle(job?.question, 48)
   if (!summary || summary === '图片反馈' || summary === '附件反馈') {
-    const fromAnalysis = summarizeFixAnswerOrNotes(job)
+    const fromAnalysis = summarizeFixAnswerOrNotes({
+      ...job,
+      internalNotes: job?.syncedNotes || job?.internalNotes
+    })
     if (fromAnalysis) summary = fromAnalysis
   }
   summary = stripIssueKeysFromSummary(summary, keys)
@@ -1457,9 +1496,14 @@ export function analyzeTranscript(transcript, requestId, baseline = null, option
   if (start >= 0) {
     let answer = null
     let failure = null
+    let boundedByNextRequest = false
     for (let index = start + 1; index < entries.length; index += 1) {
       const entry = entries[index]
       if (entry?.kind === 'message' && entry.role === 'user') {
+        if (typeof entry.text === 'string' && /\[Reply:\s*msg\s+[^\]]+\]/i.test(entry.text) && !entry.text.includes(requestId)) {
+          boundedByNextRequest = true
+          break
+        }
         result.manual = true
         continue
       }
@@ -1470,7 +1514,7 @@ export function analyzeTranscript(transcript, requestId, baseline = null, option
       if (entry?.kind === 'message' && entry.role === 'assistant' &&
           typeof entry.text === 'string' && entry.text.trim()) answer = entry.text
     }
-    if (done) {
+    if (done || boundedByNextRequest) {
       result.answer = answer
       result.failure = failure
     }

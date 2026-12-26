@@ -76,13 +76,22 @@ export function archiveJob(job) {
   const fixInternal = typeof job.fixInternal === 'string'
     ? truncateJsonBytes(job.fixInternal, STORAGE_LIMITS.historyFieldJsonBytes)
     : undefined
+  const syncedNotes = typeof job.syncedNotes === 'string'
+    ? truncateJsonBytes(job.syncedNotes, STORAGE_LIMITS.historyFieldJsonBytes)
+    : undefined
+  const correctionAnswer = typeof job.correctionAnswer === 'string'
+    ? truncateJsonBytes(job.correctionAnswer, STORAGE_LIMITS.historyFieldJsonBytes)
+    : undefined
   if (question !== job.question || answer !== job.answer ||
-      internalNotes !== job.internalNotes || fixAnswer !== job.fixAnswer || fixInternal !== job.fixInternal) {
+      internalNotes !== job.internalNotes || fixAnswer !== job.fixAnswer || fixInternal !== job.fixInternal ||
+      syncedNotes !== job.syncedNotes || correctionAnswer !== job.correctionAnswer) {
     job.question = question
     job.answer = answer
     if (internalNotes !== undefined) job.internalNotes = internalNotes
     if (fixAnswer !== undefined) job.fixAnswer = fixAnswer
     if (fixInternal !== undefined) job.fixInternal = fixInternal
+    if (syncedNotes !== undefined) job.syncedNotes = syncedNotes
+    if (correctionAnswer !== undefined) job.correctionAnswer = correctionAnswer
     job.historyTrimmed = true
   }
   return job
@@ -256,6 +265,14 @@ function validStoredJob(job, expectedId) {
     (job.execOnly === undefined || typeof job.execOnly === 'boolean') &&
     (job.autoHeld === undefined || ['cooldown', 'daily-limit'].includes(job.autoHeld)) &&
     (job.internalNotes === undefined || typeof job.internalNotes === 'string') &&
+    (job.syncedNotes === undefined || typeof job.syncedNotes === 'string') &&
+    (job.syncedAt === undefined || typeof job.syncedAt === 'string') &&
+    (job.correctionStatus === undefined || ['draft', 'sent', 'failed'].includes(job.correctionStatus)) &&
+    (job.correctionAnswer === undefined || typeof job.correctionAnswer === 'string') &&
+    (job.correctionNote === undefined || typeof job.correctionNote === 'string') &&
+    (job.correctionError === undefined || typeof job.correctionError === 'string') &&
+    (job.correctionReplyMessageId === undefined || typeof job.correctionReplyMessageId === 'string') &&
+    (job.correctionSeq === undefined || (Number.isInteger(job.correctionSeq) && job.correctionSeq >= 0)) &&
     (job.fixStatus === undefined || ['none', 'dismissed', 'working', 'ready', 'sent', 'failed'].includes(job.fixStatus)) &&
     (job.fixSessionChat === undefined || typeof job.fixSessionChat === 'string') &&
     (job.fixRequestId === undefined || typeof job.fixRequestId === 'string') &&
@@ -306,6 +323,14 @@ function normalizeLegacyJob(job) {
     ...(isStringArray(job.mediaErrors) ? { mediaErrors: job.mediaErrors } : {}),
     ...(isMediaRefArray(job.mediaRefs) ? { mediaRefs: job.mediaRefs } : {}),
     ...(typeof job.internalNotes === 'string' && job.internalNotes ? { internalNotes: job.internalNotes } : {}),
+    ...(typeof job.syncedNotes === 'string' && job.syncedNotes ? { syncedNotes: job.syncedNotes } : {}),
+    ...(typeof job.syncedAt === 'string' && job.syncedAt ? { syncedAt: job.syncedAt } : {}),
+    ...(['draft', 'sent', 'failed'].includes(job.correctionStatus) ? { correctionStatus: job.correctionStatus } : {}),
+    ...(typeof job.correctionAnswer === 'string' && job.correctionAnswer ? { correctionAnswer: job.correctionAnswer } : {}),
+    ...(typeof job.correctionNote === 'string' && job.correctionNote ? { correctionNote: job.correctionNote } : {}),
+    ...(typeof job.correctionError === 'string' && job.correctionError ? { correctionError: job.correctionError } : {}),
+    ...(typeof job.correctionReplyMessageId === 'string' && job.correctionReplyMessageId ? { correctionReplyMessageId: job.correctionReplyMessageId } : {}),
+    ...(Number.isInteger(job.correctionSeq) && job.correctionSeq >= 0 ? { correctionSeq: job.correctionSeq } : {}),
     ...(['none', 'dismissed', 'working', 'ready', 'sent', 'failed'].includes(job.fixStatus) ? { fixStatus: job.fixStatus } : {}),
     ...(typeof job.fixSessionChat === 'string' && job.fixSessionChat ? { fixSessionChat: job.fixSessionChat } : {}),
     ...(typeof job.fixRequestId === 'string' && job.fixRequestId ? { fixRequestId: job.fixRequestId } : {}),

@@ -297,3 +297,38 @@ test('persists internalNotes and fix workflow fields, truncates long fields, and
   const invalid = await createRuntimeRepository(storage).load()
   assert.equal(invalid.jobs.some(item => item.id === 'badfix'), false)
 })
+
+test('persists syncedNotes and correction fields, truncates long values, and rejects invalid correctionStatus', async () => {
+  const storage = memoryStorage()
+  await createRuntimeRepository(storage).save({
+    jobs: [makeJob('corr1', {
+      status: 'sent',
+      syncedNotes: '最新结论'.repeat(2000),
+      syncedAt: '2026-12-25T05:00:00.000Z',
+      correctionStatus: 'sent',
+      correctionAnswer: '更正：实际已修复并部署，请复测。',
+      correctionReplyMessageId: 'corr-msg-1',
+      correctionSeq: 1
+    })],
+    sessions: {},
+    seen: []
+  })
+  const loaded = await createRuntimeRepository(storage).load()
+  assert.equal(loaded.jobs.length, 1)
+  const job = loaded.jobs[0]
+  assert.equal(job.correctionStatus, 'sent')
+  assert.equal(job.correctionAnswer, '更正：实际已修复并部署，请复测。')
+  assert.equal(job.correctionReplyMessageId, 'corr-msg-1')
+  assert.equal(job.correctionSeq, 1)
+  assert.equal(job.syncedAt, '2026-12-25T05:00:00.000Z')
+  assert.equal(job.historyTrimmed, true)
+  assert.ok(jsonBytes(job.syncedNotes) <= STORAGE_LIMITS.historyFieldJsonBytes + 20)
+
+  await storage.set('job.badcorr', {
+    ...makeJob('badcorr'),
+    status: 'sent',
+    correctionStatus: 'bad-status'
+  })
+  const invalid = await createRuntimeRepository(storage).load()
+  assert.equal(invalid.jobs.some(item => item.id === 'badcorr'), false)
+})
