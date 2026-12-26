@@ -707,7 +707,7 @@ test('blockDeployBroadcast false allows deploy cards and untriggered deploy card
 
       await emitEvent(binary, {
         message_id: 'allow-deploy-1', conversation_id: 'cid-allow', sender: 'Alice',
-        content: '消息id：allow-1\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST'
+        content: '消息id：allow-1\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST\n- **完成时间**：2026-12-24 17:47:30'
       })
       let state: any
       await waitUntil(async () => {
@@ -721,7 +721,7 @@ test('blockDeployBroadcast false allows deploy cards and untriggered deploy card
 
       await emitEvent(binary, {
         message_id: 'untri-deploy-1', conversation_id: 'cid-lookback', sender: 'Bob',
-        content: '消息id：untri-1\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST'
+        content: '消息id：untri-1\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST\n- **完成时间**：2026-12-24 17:47:30'
       })
       await delay(120)
       await emitEvent(binary, { message_id: 'normal-lookback-1', conversation_id: 'cid-lookback', sender: 'Bob', content: '报错 只看正常内容' })

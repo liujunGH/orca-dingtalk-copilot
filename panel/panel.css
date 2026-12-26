@@ -1322,31 +1322,6 @@ details.disclosure > summary {
   overflow-wrap: anywhere;
 }
 
-.filtered-preview-toggle {
-  cursor: pointer;
-}
-
-.filtered-full-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 4px;
-}
-
-.filtered-full {
-  margin: 0;
-  padding: 8px;
-  max-height: 260px;
-  overflow: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--accent) 4%, var(--bg));
-  font: inherit;
-  font-size: 12px;
-}
-
 .filtered-replay-notice {
   margin: 0 0 6px;
 }
