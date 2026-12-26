@@ -42,15 +42,14 @@ export const RULE_FILTER_REASON_LABELS = {
 const DEPLOY_CARD_HEAD_RE = /消息\s*id\s*[:：]/i
 const DEPLOY_CARD_HEAD_WINDOW = 120
 const DEPLOY_DONE_TITLE_RE = /【[^】\r\n]{1,60}】[ \t]*(?:TEST|UAT|测试|预发)(?:[/／](?:TEST|UAT|测试|预发))?[ \t]*部署完成(?:[ \t]*\*\*)?[ \t]*(?:\r?\n|$)/i
-const DEPLOY_PROJECT_LABEL_RE = /\*\*项目\*\*/
-const DEPLOY_ENV_LABEL_RE = /\*\*环境\*\*/
-const DEPLOY_DONE_DETAIL_RE = /(?:完成时间|发布单元|\*\*任务\*\*|TASK-)/i
+const DEPLOY_PROJECT_LABEL_RE = /(?:\*\*)?项目(?:\*\*)?[ \t]*[:：]/
+const DEPLOY_ENV_LABEL_RE = /(?:\*\*)?环境(?:\*\*)?[ \t]*[:：]/
+const DEPLOY_DONE_TAIL_LABEL_RE = /(?:\*\*)?(?:完成时间|发布单元)(?:\*\*)?[ \t]*[:：]|(?:\*\*)?(?:完成时间|发布单元)[ \t][^\r\n：:]{1,40}[:：]/
 const DEPLOY_MERGE_TITLE_RE = /【合并部署[ \t]*[｜|][ \t]*(?:TEST|UAT|测试|预发)(?:[/／](?:TEST|UAT|测试|预发))?】/i
-const DEPLOY_MERGE_SOURCE_RE = /来源分支/
-const DEPLOY_MERGE_TARGET_RE = /目标分支/
-const DEPLOY_MERGE_ACTION_RE = /执行动作/
-const DEPLOY_MERGE_ACTION_EFFECT_RE = /执行动作[\s\S]{0,160}?(?:合入|部署)/
-const DEPLOY_MERGE_RESULT_RE = /(?:发布结果|WOS[ \t]*任务|TASK-)/i
+const DEPLOY_MERGE_SOURCE_RE = /(?:\*\*)?来源分支(?:[ \t]*[\/／][ \t]*版本)?(?:\*\*)?[ \t]*[:：]/
+const DEPLOY_MERGE_TARGET_RE = /(?:\*\*)?目标分支(?:\*\*)?[ \t]*[:：]/
+const DEPLOY_MERGE_ACTION_RE = /(?:\*\*)?执行动作(?:\*\*)?[ \t]*[:：]/
+const DEPLOY_MERGE_RESULT_RE = /(?:\*\*)?发布结果(?:\*\*)?[ \t]*[:：]|WOS[ \t]*任务|TASK-/i
 
 export function isDeployBroadcast(content) {
   if (typeof content !== 'string' || !content.trim()) return false
@@ -58,13 +57,12 @@ export function isDeployBroadcast(content) {
   const doneCard = DEPLOY_DONE_TITLE_RE.test(content) &&
     DEPLOY_PROJECT_LABEL_RE.test(content) &&
     DEPLOY_ENV_LABEL_RE.test(content) &&
-    DEPLOY_DONE_DETAIL_RE.test(content)
+    DEPLOY_DONE_TAIL_LABEL_RE.test(content)
   if (doneCard) return true
   const mergeCard = DEPLOY_MERGE_TITLE_RE.test(content) &&
     DEPLOY_MERGE_SOURCE_RE.test(content) &&
     DEPLOY_MERGE_TARGET_RE.test(content) &&
     DEPLOY_MERGE_ACTION_RE.test(content) &&
-    DEPLOY_MERGE_ACTION_EFFECT_RE.test(content) &&
     DEPLOY_MERGE_RESULT_RE.test(content)
   return mergeCard
 }

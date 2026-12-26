@@ -4,7 +4,7 @@
 
 - `orca-plugin.json` `id`：`dingtalk-copilot-direct`
 - 本机 dev 加载后的插件键：`local.dingtalk-copilot-direct`
-- 版本：`0.2.0-custom.3`
+- 版本：`0.2.0-custom.4`
 - 仓库：<https://github.com/liujunGH/orca-dingtalk-copilot>
 
 基线为上游 v0.1.8（commit `bc499f7e8a39a6b561372595c0b6a67b9bf38d0e`），并保留原 PR 分支 `feat/direct-chat-and-atomic-rules` 上的全部定制能力。上游 PR #2 原样保留，不催促、不强推、不更新。
@@ -116,3 +116,8 @@ orca plugin dev request local.dingtalk-copilot-direct bridge.removeRule --data '
 - **拦截记录完整快照与补投**：`filtered.v1` 条目保留原字段并新增 `pattern`（命中的自定义正则原文）、`reasonCode`（`deploy-broadcast` / `exclude-pattern`）、`eventSnapshot`（完整原始 event 深拷贝，`content` 超 20,000 字截断并标记 `truncated: true`）、`replayedAt`、`replayError`，`preview` 展示长度提升到 200 字；仍最多保留最近 50 条，仅在新增拦截或补投状态变化时串行持久化，不影响主 state 读写。存量旧记录在 `bridge.listFiltered` 中正常展示并标记 `canReplay: false`；截断快照同样不可补投，绝不使用 preview 冒充全文。
 - **`bridge.replayFiltered`**：入参 `{ messageIds?: string[], all?: boolean, force?: boolean }`，返回 `{ results, okCount, failCount }`。默认跳过已补投记录（`{ ok: true, skipped: true, message: '此前已补投' }`），`force: true` 才重投；规则不存在/停用/触发不匹配/队列或存储失败均记录 `replayError` 且不标记 `replayedAt`；有效记录绕过 `evaluateRuleFilter`（保留 AI 标记、本人自发消息等安全检查），复用统一单事件投递函数按规则当前配置（含最新 `targetChatId`）投递，成功后写入 `replayedAt` 并持久化。
 - **面板与 `watch.py`**：规则页「已本地拦截」提供最简单的单条补投与「补投全部未补投」按钮，展示成功/失败条数及失败原因，已补投记录显示时间且不重复投递。`watch.py` 新增 `replay <messageId>...` / `replay --all`（支持 `--force`）输出格式化 JSON；`watch.py filtered` 透传 `canReplay`/`replayedAt` 状态；新增 `watch.py exclude add/remove <ruleId> <pattern>` 安全增删规则 `excludePatterns`（读取当前规则、去重追加或移除，仅通过 `bridge.upsertRule` 局部更新该字段，不动 `targetChatId`/`allowedSenders`/`prefix`/`expiresAt` 等其他字段，校验失败原样报错且不改规则），并在 `dingtalk-watch/SKILL.md` 写入 Agent 自助补注册固定模板噪音排除项的指引（3~5 个固定结构特征组合成多特征正则，宁不拦勿误伤）。
+
+## 9. v0.2.0-custom.4 增补
+
+- **部署播报过滤进一步收紧为逐项 AND（缺一即放行）**：A 类「部署完成卡片」必须同时满足：① 开头 120 字符内 `消息id：` 卡片头；② 严格 `【...】TEST/UAT/测试/预发 部署完成` 标题（后接换行/字段分隔）；③ `项目` 字段标签（`**项目**：` 或 `项目：`）；④ `环境` 字段标签；⑤ `完成时间` 或 `发布单元` 字段标签。B 类「合并部署卡片」必须同时满足：① `消息id：` 卡片头；② 严格 `【合并部署｜TEST/UAT/测试/预发】` 标题；③ `来源分支`（或 `来源分支/版本`）字段标签；④ `目标分支` 字段标签；⑤ `执行动作` 字段标签；⑥ `发布结果` 字段标签或 `WOS 任务`/`TASK-`。去掉 B 类「至少 2 个字段」计数与 `执行动作` 附近 `合入/部署` 的附加判断，缺任一特征都不拦截；截断残缺卡片按宁漏勿杀放过。历史备份 75 条回放仍为 TP=45/46、FP=0/29。
+- **Agent 自助排除项 CLI**：`watch.py exclude add/remove <ruleId> '<pattern>'` 读取当前规则完整字段，仅去重追加或精确移除 `excludePatterns` 后通过 `bridge.upsertRule` 原子保存（带完整 rule 对象，其他字段原样传回，绝不直接改 `storage.json` 或 disable 插件），校验失败原样报错退出非零；输出 `{ ok, action, ruleId, excludePatterns }`。

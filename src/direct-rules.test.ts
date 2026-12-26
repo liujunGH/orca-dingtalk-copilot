@@ -866,7 +866,7 @@ test('replayFiltered delivers full snapshot past the prefilter to the rule curre
         return state.running && state.listeners.r_replay === 'ready'
       }, 800, 25)
 
-      const card = '消息id：**full-snapshot-1**\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST（测试中）\n- **任务**：TASK-REPLAY-1'
+      const card = '消息id：**full-snapshot-1**\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST（测试中）\n- **完成时间**：2026-12-27 10:00:00\n- **任务**：TASK-REPLAY-1'
       await emitEvent(binary, {
         message_id: 'flt-replay-1', conversation_id: 'cid-replay', sender: '调度机器人', content: card
       })

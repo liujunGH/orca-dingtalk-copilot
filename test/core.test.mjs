@@ -1358,16 +1358,18 @@ test('selectMatchedRule keeps first-match behavior without exclusive and applies
   assert.equal(REJECTION_REASON_LABELS.exclusive, '被独占（exclusive）规则短路跳过')
 })
 
-test('deploy broadcast detection requires all fixed card features without touching normal discussion', () => {
+test('deploy broadcast detection requires every fixed card feature (AND) without touching normal discussion', () => {
   for (const card of [
     '消息id：**4844f38e-696c-4c0b-98c3-5ae97696c0b3**  \n**【aps-new-vue】TEST 部署完成**  \n- **项目**：aps-new-vue- **环境**：TEST（测试中）- **迭代**：IT2611110940364- **分支**：origin/test- **提交**：7359c0621f07- **发布单元 aps-new-vue**：apsnew-ui-web #114- **完成时间**：2026-12-24 17:47:30- **任务**：TASK-01MAKQ1X4E09AHPKTZCVZ7N7D0',
     '消息id：abc  \n**【aps-new-vue】UAT 部署完成**  \n- **项目**：aps-new-vue\n- **环境**：UAT（UAT）\n- **完成时间**：2026-12-25 18:24:05',
-    '消息id: abc\n**【任意前端仓】测试 部署完成**\n- **项目**：web-app\n- **环境**：测试\n- **任务**：TASK-1',
+    '消息id: abc\n**【任意前端仓】测试 部署完成**\n- **项目**：web-app\n- **环境**：测试\n- **完成时间**：2026-12-25 10:00:00',
     '消息id：abc\n**【web-app】预发 部署完成\n- **项目**：web-app\n- **环境**：预发\n- **发布单元**：web #2',
+    '消息id：abc\n**【plain】TEST 部署完成**\n项目：plain-app\n环境：TEST\n发布单元：web #1',
     '用户在约 8 秒内连续发送了 2 条消息（按时间顺序）：\n[消息 1 · 19:02:26]\n消息id：**d1e11606-6ff5-430d-9fff-20ca4c2fe592**  \n**【aps-new-vue】TEST 部署完成**  \n- **项目**：aps-new-vue- **环境**：TEST（测试中）- **完成时间**：2026-12-25 19:02:22\n[消息 2 · 19:02:33]\n消息id：8c15e658  \n**【合并部署｜TEST】拆分导入记录与操作记录弹窗**  \n**来源分支/版本：** aps-v1.0.2（b1b1d60）  \n**目标分支：** test（合并提交 004af0f）  \n**执行动作：** 已合入远程 origin/test  \n**发布结果：** WOS 任务 TASK-1 成功',
     '消息id：**afb9c7ee-504c-40ff-a0ca-42af274c4c6e**  \n**【合并部署｜TEST】完成安全修复并统一 Vue 版本**  \n**来源分支/版本：** aps-v1.0.2（**afd73c9**）  \n**目标分支：** test（合并提交 **7359c06**）  \n**执行动作：** 已合入远程 origin/test，并完成 TEST 环境构建部署  \n**发布结果：** WOS 任务 **TASK-01MAKQ1X4E09AHPKTZCVZ7N7D0** 成功',
     '消息id：abc  \n**【合并部署｜UAT】拆分导入记录与操作记录弹窗**  \n**来源分支/版本：** aps-v1.0.2\n**目标分支：** uat\n**执行动作：** 已部署到 UAT\n**发布结果：** 成功',
-    '消息id：abc\n**【合并部署|测试】标题**\n**来源分支：** feat/x\n**目标分支：** test\n**执行动作：** 已合入远程分支\n**WOS 任务：** TASK-9'
+    '消息id：abc\n**【合并部署|测试】标题**\n**来源分支：** feat/x\n**目标分支：** test\n**执行动作：** 已完成\n**WOS 任务：** TASK-9',
+    '消息id：abc\n**【合并部署｜TEST】测试标题**\n来源分支：feat/x\n目标分支：test\n执行动作：已完成\n发布结果：成功'
   ]) {
     assert.equal(isDeployBroadcast(card), true, card)
   }
@@ -1388,17 +1390,20 @@ test('deploy broadcast detection requires all fixed card features without touchi
     '消息id：abc\n**项目**：x\n**环境**：TEST\n**完成时间**：now',
     '消息id：abc\n**【aps-new-vue】TEST 部署完成后联调发现问题**\n- **项目**：aps-new-vue\n- **环境**：TEST\n- **完成时间**：now',
     '消息id：abc\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST',
-    '消息id：abc\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **任务**：TASK-1',
+    '消息id：abc\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **完成时间**：now',
     '消息id：abc\n**【aps-new-vue】TEST 部署完成**\n- **环境**：TEST\n- **完成时间**：now',
+    '消息id：abc\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST\n- **任务**：TASK-1',
     '**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST\n- **完成时间**：now',
     '消息id：abc\n**【合并部署｜TEST】这个方案大家怎么看**',
     '消息id：abc\n**【合并部署｜TEST】只有部分字段**\n**来源分支/版本：** a\n**目标分支：** test\n**执行动作：** 已合入远程\n',
+    '消息id：abc\n**【合并部署｜TEST】测试标题**\n**来源分支：** a\n**目标分支：** test',
     '消息id：abc\n**【合并部署｜TEST】测试标题**\n**来源分支：** a\n**执行动作：** 已合入\n**发布结果：** 成功',
     '消息id：abc\n**【合并部署｜TEST】测试标题**\n**目标分支：** test\n**执行动作：** 已合入\n**发布结果：** 成功',
     '消息id：abc\n**【合并部署｜TEST】测试标题**\n**来源分支：** a\n**目标分支：** test\n**发布结果：** 成功',
-    '消息id：abc\n**【合并部署｜TEST】测试标题**\n**来源分支：** a\n**目标分支：** test\n**执行动作：** 已完成\n**发布结果：** 成功',
     '消息id：abc\n**【合并部署】缺环境竖线**\n**来源分支：** a\n**目标分支：** test\n**执行动作：** 已合入\n**发布结果：** 成功',
     '**【合并部署｜TEST】缺消息头**\n**来源分支：** a\n**目标分支：** test\n**执行动作：** 已合入\n**发布结果：** 成功',
+    '消息id：abc\n**来源分支：** a\n**目标分支：** test\n**执行动作：** 已合入\n**发布结果：** 成功',
+    '消息id：$id  \n**【合并部署｜TEST】更新浏览器验收与阻塞状态文档**  \n**来源分支/版本：** \x07ps-v1.0.2（',
     '消息id：`8f64f713-5300-44c0-afca-67ac92f2aac4`\n**通知对象：** @尔岚 \n\n### 【联调确认｜计划单生成】品类「合并单据」「解除合并」后端是否需补齐\n\n**背景/现状：** 前端已开放',
     ''
   ]) {
