@@ -51,6 +51,8 @@ let stageTimer, timeoutText = null, settingTexts = {}, saveNotice = ''
 let lastDeleted = null, confirmIgnoreAll = false, editorStateUpdater = null
 let openDiagnostics = false
 let openFiltered = false
+let filteredNotice = ''
+const expandedFiltered = new Set()
 let diagnosticTrigger = null, triggerNotice = null
 const profileDrafts = new Map(), answers = new Map(), fixAnswers = new Map(), manualReplies = new Map(), correctionAnswers = new Map()
 const manualComposeJobs = new Set(), correctionComposeJobs = new Set()
@@ -148,6 +150,7 @@ async function action(work) {
     busy = false; document.body.removeAttribute('aria-busy')
     renderSave(); updateStatus(); updatePickers(); editorStateUpdater?.()
     if (tab === 'settings') renderSettings()
+    if (tab === 'rules' && !ruleDetail) renderFilteredSection()
   }
 }
 
@@ -427,29 +430,103 @@ function filteredRecords() {
   return Array.isArray(state?.filtered) ? state.filtered : []
 }
 
+async function replayFilteredRecords(payload) {
+  const result = await api.request('bridge.replayFiltered', payload)
+  acceptSnapshot(await api.request('bridge.state'))
+  const skipped = result.results.filter(item => item.skipped).length
+  const failures = result.results
+    .filter(item => !item.ok)
+    .map(item => `${item.messageId}：${item.error || '补投失败'}`)
+  const summary = `补投完成：成功 ${result.okCount} 条，失败 ${result.failCount} 条${skipped ? `（${skipped} 条此前已补投）` : ''}`
+  filteredNotice = failures.length ? `${summary}；${failures.join('；')}` : summary
+  announce(filteredNotice)
+  renderFilteredSection()
+}
+
 function renderFilteredSection() {
   const wrap = $('#filtered-wrap')
   if (!wrap) return
   const records = filteredRecords()
-  const body = records.length
-    ? el('div', { class: 'diag-list' }, ...records.map(entry => {
-      const rule = (draft?.rules || state?.config?.rules || []).find(item => item.id === entry.ruleId)
-      const conversation = draft?.labels?.[entry.conversation] || entry.conversation || '未知会话'
-      return el('div', { class: 'diag-item' },
-        el('div', { class: 'diag-head' },
-          text(new Date(entry.filteredAt).toLocaleString(), 'small muted'),
-          text(entry.reason || '本地拦截', 'badge status-warn')),
-        el('div', { class: 'small' }, `${rule?.name || entry.ruleId} · ${conversation} · ${entry.senderName || '未知发送人'}`),
-        entry.preview ? el('div', { class: 'small muted diag-preview' }, entry.preview) : null)
-    }))
-    : el('p', { class: 'small muted' }, '暂无本地拦截记录。')
+  const rules = draft?.rules || state?.config?.rules || []
+  const pendingCount = records.filter(entry => !entry.replayedAt).length
+  const entryNodes = records.map(entry => {
+    const rule = rules.find(item => item.id === entry.ruleId)
+    const conversation = draft?.labels?.[entry.conversation] || state?.config?.labels?.[entry.conversation] || entry.conversation || '未知会话'
+    const key = `${entry.messageId}\0${entry.ruleId}`
+    const expanded = expandedFiltered.has(key)
+    const snapshot = entry.eventSnapshot && typeof entry.eventSnapshot === 'object' ? entry.eventSnapshot : null
+    const fullContent = snapshot && typeof snapshot.content === 'string' ? snapshot.content : ''
+    const truncated = snapshot?.truncated === true
+    const canReplay = entry.canReplay === true && Boolean(snapshot) && !truncated
+    const replayedAt = typeof entry.replayedAt === 'string' && entry.replayedAt ? entry.replayedAt : ''
+    const toggleFull = () => {
+      if (expanded) expandedFiltered.delete(key)
+      else expandedFiltered.add(key)
+      renderFilteredSection()
+    }
+    const replay = () => {
+      if (!canReplay) {
+        filteredNotice = `${entry.messageId}：该记录未保存完整原文，请到钉钉查看原消息`
+        announce(filteredNotice)
+        renderFilteredSection()
+        return
+      }
+      if (replayedAt && !window.confirm(`该记录已于 ${new Date(replayedAt).toLocaleString()} 补投，确认再次补投？`)) return
+      void action(async () => {
+        await replayFilteredRecords({ messageIds: [entry.messageId], ...(replayedAt ? { force: true } : {}) })
+      })
+    }
+    const nodes = [
+      el('div', { class: 'diag-head' },
+        text(new Date(entry.filteredAt).toLocaleString(), 'small muted'),
+        text(entry.reason || '本地拦截', 'badge status-warn')),
+      el('div', { class: 'small' }, `${rule?.name ? `${rule.name}（${entry.ruleId}）` : entry.ruleId} · ${conversation} · ${entry.senderName || '未知发送人'}`),
+      entry.preview ? el('div', {
+        class: 'small muted diag-preview filtered-preview-toggle',
+        title: '点击展开或收起完整内容',
+        onclick: toggleFull
+      }, entry.preview) : null,
+      el('div', { class: 'row diag-head-actions' },
+        button(expanded ? '收起全文' : '查看全文', toggleFull, { class: 'btn-sm' }),
+        button(replayedAt ? '再次补投' : '补投', replay, {
+          class: 'btn-sm',
+          disabled: busy,
+          title: canReplay ? '补投到该规则当前目标会话' : '该记录未保存完整原文，请到钉钉查看原消息'
+        }),
+        replayedAt ? text(`已补投 ${new Date(replayedAt).toLocaleString()}`, 'small muted') : null,
+        entry.replayError ? text(`补投失败：${entry.replayError}`, 'small muted') : null)
+    ]
+    if (expanded) {
+      nodes.push(el('div', { class: 'filtered-full-wrap' },
+        fullContent
+          ? el('pre', { class: 'filtered-full' }, fullContent)
+          : el('div', { class: 'small muted' }, `${entry.preview || '（无内容）'}（仅保存摘要，未保存完整原文）`),
+        truncated ? el('div', { class: 'small muted' }, '原文超过 20,000 字，已截断保存；该记录无法补投。') : null))
+    }
+    return el('div', { class: 'diag-item' }, ...nodes)
+  })
+  const body = el('div', { class: 'filtered-section' },
+    filteredNotice ? el('p', { class: 'small notice filtered-replay-notice', role: 'status' }, filteredNotice) : null,
+    records.length
+      ? el('div', { class: 'diag-list' }, ...entryNodes)
+      : el('p', { class: 'small muted' }, '暂无本地拦截记录。'))
   const details = disclosure(`已本地拦截（最近 ${records.length} 条）`,
     body,
-    row(button('清空拦截记录', () => action(async () => {
-      acceptSnapshot(await api.request('bridge.clearFiltered'))
-      announce('已清空本地拦截记录')
-      renderRules()
-    }), { disabled: !records.length || busy, class: 'btn-sm' })))
+    row(
+      button('补投全部未补投', () => {
+        if (!window.confirm('确认将全部未补投的拦截消息补投到各自规则当前目标会话？')) return
+        void action(async () => { await replayFilteredRecords({ all: true }) })
+      }, {
+        disabled: !pendingCount || busy,
+        class: 'btn-sm',
+        title: pendingCount ? `将处理 ${pendingCount} 条未补投记录` : '没有未补投的拦截记录'
+      }),
+      button('清空拦截记录', () => action(async () => {
+        acceptSnapshot(await api.request('bridge.clearFiltered'))
+        filteredNotice = ''
+        announce('已清空本地拦截记录')
+        renderRules()
+      }), { disabled: !records.length || busy, class: 'btn-sm' })))
   details.open = openFiltered
   details.addEventListener('toggle', () => { openFiltered = details.open })
   wrap.replaceChildren(details)
@@ -1081,10 +1158,10 @@ function renderEditor() {
     patch({ priority: Number.isFinite(parsed) ? parsed : trimmed })
   }, { inputMode: 'decimal', maxLength: 16 })
   const exclusiveField = checkbox('独占投递（exclusive）：多条命中时仅按优先级投递一条', Boolean(rule.exclusive), checked => patch({ exclusive: checked }))
-  const blockDeployField = checkbox('拦截部署播报卡片（默认开启）', rule.blockDeployBroadcast !== false, checked => patch({ blockDeployBroadcast: checked }))
-  const excludePatternsField = textarea('排除正则（可选，每行一条）', (rule.excludePatterns || []).join('\n'), value => {
+  const blockDeployField = checkbox('拦截部署播报卡片（多特征严格匹配，默认开启）', rule.blockDeployBroadcast !== false, checked => patch({ blockDeployBroadcast: checked }))
+  const excludePatternsField = textarea('排除正则（可选，每行一条，至少 12 个字符）', (rule.excludePatterns || []).join('\n'), value => {
     patch({ excludePatterns: value.split(/\r?\n/).map(item => item.trim()).filter(Boolean) })
-  }, { rows: 2, placeholder: '例如：^\\[巡检\\]|例行播报' })
+  }, { rows: 2, placeholder: '例如：^\\[巡检\\]\\s*播报\\s*例行通知' })
   const targetChatIdField = input('目标会话 ID（可选，仅执行（exec）模式可用）', rule.targetChatId || '', value => patch({ targetChatId: value }), {
     maxLength: 128,
     placeholder: 'chat-xxx（可带 chat: 或 orca_session_id: 前缀）',
@@ -1111,6 +1188,7 @@ function renderEditor() {
     exclusiveField,
     blockDeployField,
     excludePatternsField,
+    el('p', { class: 'small muted' }, '宁漏勿杀：建议写长特征完整句，误拦可在下方补投；每条排除正则至少 12 个字符，避免短词误伤正常消息。'),
     el('p', { class: 'small muted' }, 'exclusive 命中时按 priority 降序（同优先级按规则顺序）取第一条，其余命中规则跳过；部署播报拦截与排除正则在进入聚合前过滤。')
   ))
   if (['group', 'all-group', 'at-me'].includes(rule.kind) || legacyDirectAllow.length > 0) {

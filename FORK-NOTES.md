@@ -4,7 +4,7 @@
 
 - `orca-plugin.json` `id`：`dingtalk-copilot-direct`
 - 本机 dev 加载后的插件键：`local.dingtalk-copilot-direct`
-- 版本：`0.2.0-custom.2`
+- 版本：`0.2.0-custom.3`
 - 仓库：<https://github.com/liujunGH/orca-dingtalk-copilot>
 
 基线为上游 v0.1.8（commit `bc499f7e8a39a6b561372595c0b6a67b9bf38d0e`），并保留原 PR 分支 `feat/direct-chat-and-atomic-rules` 上的全部定制能力。上游 PR #2 原样保留，不催促、不强推、不更新。
@@ -108,4 +108,11 @@ orca plugin dev request local.dingtalk-copilot-direct bridge.removeRule --data '
 - **规则上限与计数**：`MAX_RULES` 由 20 放宽到 200；按是否有 `expiresAt` 区分常驻/临时（空 `expiresAt` 为常驻，非空为临时），面板规则区显示「常驻 x / 临时 y（共 z / 200）」，`watch.py list` 顶层新增 `summary: {total, permanent, temporary, maxRules}` 且保留原有字段。
 - **priority + exclusive 防重叠**：规则新增 `priority`（有限数值，默认 0）与 `exclusive`（布尔，默认 false）。消息命中的所有规则中无 exclusive 时保持原有首条命中行为；存在 exclusive 时在命中的 exclusive 规则中按 priority 降序（同优先级按规则顺序）取第一条作为唯一投递规则，其余命中规则跳过并向诊断日志写入轻量记录；被跳过的消息不会进入其他规则的聚合批次，lookback 同时按规则过滤与全局 `seen` 去重排除已投递消息。
 - **引用原文进入提示词**：交给 Bot 的 prompt 在「用户问题」前加入 `对方引用的原文（本条消息是对它的回复）：` 及 `job.quotedText`（有 `quotedSender` 时一并附上原消息发送人）。
-- **入聚合前过滤部署播报与自定义排除正则**：新增 `blockDeployBroadcast`（布尔，默认 true，存量配置缺省规范化后默认开启）与 `excludePatterns`（字符串数组，默认 []，每条保存时复用触发正则安全校验，非法正则拒绝且不写入）。过滤发生在原始入站消息进入聚合批次与 lookback 缓冲之前；内置模板只匹配部署完成/合并部署卡片标题与带 `消息id：` 头的部署完成卡片，不误伤普通「部署完成」讨论。最近 50 条拦截记录保存在独立存储键 `filtered.v1`（字段：messageId、ruleId、conversation、senderName、reason、preview、filteredAt），提供 `bridge.listFiltered` / `bridge.clearFiltered`，面板规则页提供「已本地拦截」折叠展示/清空，`watch.py filtered` 只读查询。
+- **入聚合前过滤部署播报与自定义排除正则**：新增 `blockDeployBroadcast`（布尔，默认 true，存量配置缺省规范化后默认开启）与 `excludePatterns`（字符串数组，默认 []，每条保存时复用触发正则安全校验、非法正则拒绝且不写入，自 v0.2.0-custom.3 起每条 trim 后至少 12 个字符）。过滤发生在原始入站消息进入聚合批次与 lookback 缓冲之前；v0.2.0-custom.3 起内置判定升级为多特征严格联合匹配（宁漏勿杀），普通讨论/引用/提问不误伤，并支持误拦记录完整原文补投（详见第 8 节）。
+
+## 8. v0.2.0-custom.3 增补
+
+- **严格部署卡片过滤（宁漏勿杀）**：`isDeployBroadcast` 改为多特征严格联合匹配，共同硬门槛为消息开头 120 字符内存在 `消息id：` 卡片头；A 类「单项目部署完成卡片」要求紧贴 `】` 的具体环境（`TEST/UAT/测试/预发`）加 `部署完成` 标题（后接换行或卡片字段分隔，普通「部署完成后/部署完成不了」不命中）且正文含 `项目` 字段与 `环境/完成时间/任务/迭代/分支/提交/发布单元` 至少 1 个字段；B 类「合并部署卡片」要求 `【合并部署｜TEST/UAT/测试/预发】` 严格标题（裸 `【合并部署】` 不命中）且正文至少含 `来源分支/版本`、`目标分支`、`执行动作`、`发布结果`、`WOS 任务` 中 2 个字段标签。历史备份 75 条任务回放：原 29 条非部署任务 FP=0，原 46 条部署卡片 TP=45（1 条截断残缺卡片按宁漏勿杀放过）。`excludePatterns` 每条 trim 后至少 12 个字符，过短明确报错并提示写完整长句或多特征正则；面板输入框同步提示「宁漏勿杀：建议写长特征完整句，误拦可在下方补投」。
+- **拦截记录完整快照与补投**：`filtered.v1` 条目保留原字段并新增 `pattern`（命中的自定义正则原文）、`reasonCode`（`deploy-broadcast` / `exclude-pattern`）、`eventSnapshot`（完整原始 event 深拷贝，`content` 超 20,000 字截断并标记 `truncated: true`）、`replayedAt`、`replayError`，`preview` 展示长度提升到 200 字；仍最多保留最近 50 条，仅在新增拦截或补投状态变化时串行持久化，不影响主 state 读写。存量旧记录在 `bridge.listFiltered` 中正常展示并标记 `canReplay: false`；截断快照同样不可补投，绝不使用 preview 冒充全文。
+- **`bridge.replayFiltered`**：入参 `{ messageIds?: string[], all?: boolean, force?: boolean }`，返回 `{ results, okCount, failCount }`。默认跳过已补投记录（`{ ok: true, skipped: true, message: '此前已补投' }`），`force: true` 才重投；规则不存在/停用/触发不匹配/队列或存储失败均记录 `replayError` 且不标记 `replayedAt`；有效记录绕过 `evaluateRuleFilter`（保留 AI 标记、本人自发消息等安全检查），复用统一单事件投递函数按规则当前配置（含最新 `targetChatId`）投递，成功后写入 `replayedAt` 并持久化。
+- **面板与 `watch.py`**：规则页「已本地拦截」支持点击预览或「查看全文」展开 `eventSnapshot.content`（无快照显示摘要并注明仅存摘要）、单条补投/已补投后确认再次补投、顶部「补投全部未补投」二次确认并展示成功/失败条数及原因。`watch.py` 新增 `replay <messageId>...` / `replay --all`（支持 `--force`）输出格式化 JSON；`watch.py filtered` 透传 `canReplay`/`replayedAt` 状态。

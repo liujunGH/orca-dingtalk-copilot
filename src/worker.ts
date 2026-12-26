@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Config, DiagnosticEntry, FilteredEntry, InspectResult, Job, JobCounts, PersonOption, Rule, Snapshot } from './protocol'
+import type { Config, DiagnosticEntry, FilteredEntry, InspectResult, Job, JobCounts, PersonOption, ReplayFilteredItem, Rule, Snapshot } from './protocol'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
@@ -16,7 +16,10 @@ import {
   MAX_MESSAGE_CHARS,
   MAX_LISTENER_SCOPES,
   MAX_DIAGNOSTICS,
+  MAX_EXCLUDE_PATTERN_CHARS,
   MAX_FILTERED_RECORDS,
+  MAX_FILTERED_PREVIEW_CHARS,
+  MAX_FILTERED_SNAPSHOT_CHARS,
   MAX_DIAGNOSTIC_CONTENT_CHARS,
   MAX_DIAGNOSTIC_PAYLOAD_BYTES,
   MAX_DIAGNOSTIC_PAYLOADS_BYTES,
@@ -180,6 +183,70 @@ function describeJobError(error: unknown, stage: string): string {
   return `${label}：${cleanErrorText(error)}`
 }
 
+function cloneFilteredSnapshot(rawEvent: unknown): (Record<string, unknown> & { truncated?: boolean }) | null {
+  if (!rawEvent || typeof rawEvent !== 'object' || Array.isArray(rawEvent)) return null
+  let snapshot: any
+  try {
+    snapshot = JSON.parse(JSON.stringify(rawEvent))
+  } catch {
+    return null
+  }
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null
+  if (typeof snapshot.content === 'string' && snapshot.content.length > MAX_FILTERED_SNAPSHOT_CHARS) {
+    snapshot.content = snapshot.content.slice(0, MAX_FILTERED_SNAPSHOT_CHARS)
+    snapshot.truncated = true
+  }
+  return snapshot
+}
+
+function normalizeFilteredRecord(entry: any): FilteredEntry | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
+  if (typeof entry.messageId !== 'string' || typeof entry.ruleId !== 'string') return null
+  const messageId = entry.messageId.slice(0, 128)
+  if (!messageId) return null
+  const reason = typeof entry.reason === 'string' ? entry.reason.slice(0, 160) : ''
+  const reasonCode = entry.reasonCode === 'exclude-pattern' || entry.reasonCode === 'deploy-broadcast'
+    ? entry.reasonCode
+    : reason.includes(RULE_FILTER_REASON_LABELS['exclude-pattern'])
+      ? 'exclude-pattern'
+      : 'deploy-broadcast'
+  let eventSnapshot: FilteredEntry['eventSnapshot'] = null
+  if (entry.eventSnapshot && typeof entry.eventSnapshot === 'object' && !Array.isArray(entry.eventSnapshot)) {
+    try {
+      eventSnapshot = JSON.parse(JSON.stringify(entry.eventSnapshot))
+    } catch {
+      eventSnapshot = null
+    }
+  }
+  return {
+    messageId,
+    ruleId: entry.ruleId.slice(0, 64),
+    conversation: typeof entry.conversation === 'string' ? entry.conversation.slice(0, 120) : '',
+    senderName: typeof entry.senderName === 'string' ? entry.senderName.slice(0, 120) : '',
+    reason,
+    reasonCode,
+    pattern: typeof entry.pattern === 'string' ? entry.pattern.slice(0, MAX_EXCLUDE_PATTERN_CHARS) : '',
+    preview: typeof entry.preview === 'string' ? entry.preview.slice(0, MAX_FILTERED_PREVIEW_CHARS) : '',
+    filteredAt: typeof entry.filteredAt === 'string' && entry.filteredAt ? entry.filteredAt : new Date().toISOString(),
+    eventSnapshot,
+    replayedAt: typeof entry.replayedAt === 'string' && entry.replayedAt ? entry.replayedAt : null,
+    replayError: typeof entry.replayError === 'string' && entry.replayError ? entry.replayError.slice(0, 300) : null
+  }
+}
+
+function filteredCanReplay(entry: FilteredEntry): boolean {
+  return Boolean(entry.eventSnapshot && typeof entry.eventSnapshot === 'object' && entry.eventSnapshot.truncated !== true)
+}
+
+function replayFailureText(reason: string): string {
+  if (reason === 'duplicate') return '该消息已创建过任务（重复消息），未再次入队'
+  if (reason === 'resent') return '与处理中或刚处理的任务重复，未再次入队'
+  if (reason === 'unknown-session') return '该会话仍有待确认任务，请先核实并解除待确认后再补投'
+  if (reason === 'queue-full') return '待处理任务已达上限，请先审核、忽略或清理后再补投'
+  if (reason === 'storage') return '任务保存失败，无法补投；请检查插件存储'
+  return '投递失败，请稍后重试'
+}
+
 let shutdown: (() => Promise<void>) | undefined
 export async function deactivate() { await shutdown?.() }
 
@@ -224,18 +291,9 @@ export default async function activate(orca: OrcaWorkerApi) {
     const storedFiltered = await orca.storage.get('filtered.v1')
     if (Array.isArray(storedFiltered)) {
       filteredRecords = storedFiltered
-        .filter(entry => entry && typeof entry === 'object' &&
-          typeof entry.messageId === 'string' && typeof entry.ruleId === 'string')
+        .map(entry => normalizeFilteredRecord(entry))
+        .filter((entry): entry is FilteredEntry => entry !== null)
         .slice(0, MAX_FILTERED_RECORDS)
-        .map(entry => ({
-          messageId: entry.messageId.slice(0, 128),
-          ruleId: entry.ruleId.slice(0, 64),
-          conversation: typeof entry.conversation === 'string' ? entry.conversation.slice(0, 120) : '',
-          senderName: typeof entry.senderName === 'string' ? entry.senderName.slice(0, 120) : '',
-          reason: typeof entry.reason === 'string' ? entry.reason.slice(0, 160) : '',
-          preview: typeof entry.preview === 'string' ? entry.preview.slice(0, 120) : '',
-          filteredAt: typeof entry.filteredAt === 'string' ? entry.filteredAt : new Date().toISOString()
-        }))
     }
   } catch {}
   let filteredSave: Promise<void> = Promise.resolve()
@@ -361,7 +419,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       notice,
       autoUsageToday: jobs.filter(job => job.auto === true && new Date(job.createdAt).toDateString() === new Date().toDateString()).length,
       diagnostics: diagnostics.map(entry => ({ ...entry })),
-      filtered: filteredRecords.map(entry => ({ ...entry }))
+      filtered: filteredRecords.map(entry => ({ ...entry, canReplay: filteredCanReplay(entry) }))
     }
   }
 
@@ -536,8 +594,12 @@ export default async function activate(orca: OrcaWorkerApi) {
       ? event.sender.trim().slice(0, 120)
       : (typeof event?.sender_open_dingtalk_id === 'string' ? event.sender_open_dingtalk_id.trim().slice(0, 120) : '')
     const rawContent = typeof event?.content === 'string' ? event.content : ''
-    const reason = filter.reason === 'exclude-pattern'
-      ? `${RULE_FILTER_REASON_LABELS['exclude-pattern']}：${filter.pattern || ''}`
+    const reasonCode = filter.reason === 'exclude-pattern' ? 'exclude-pattern' : 'deploy-broadcast'
+    const pattern = reasonCode === 'exclude-pattern'
+      ? String(filter.pattern || '').trim().slice(0, MAX_EXCLUDE_PATTERN_CHARS)
+      : ''
+    const reason = reasonCode === 'exclude-pattern'
+      ? `${RULE_FILTER_REASON_LABELS['exclude-pattern']}：${pattern}`
       : RULE_FILTER_REASON_LABELS['deploy-broadcast']
     filteredRecords.unshift({
       messageId,
@@ -545,8 +607,13 @@ export default async function activate(orca: OrcaWorkerApi) {
       conversation,
       senderName,
       reason,
-      preview: rawContent.replace(/\s+/g, ' ').trim().slice(0, 120),
-      filteredAt: new Date().toISOString()
+      reasonCode,
+      pattern,
+      preview: rawContent.replace(/\s+/g, ' ').trim().slice(0, MAX_FILTERED_PREVIEW_CHARS),
+      filteredAt: new Date().toISOString(),
+      eventSnapshot: cloneFilteredSnapshot(event),
+      replayedAt: null,
+      replayError: null
     })
     if (filteredRecords.length > MAX_FILTERED_RECORDS) filteredRecords.length = MAX_FILTERED_RECORDS
     try { await persistFiltered() } catch {}
@@ -1782,6 +1849,82 @@ export default async function activate(orca: OrcaWorkerApi) {
     return { created: true, job }
   }
 
+  const collectReplayMediaRefs = (event: any): MediaRef[] => {
+    const refs: MediaRef[] = []
+    const seen = new Set<string>()
+    const add = (value: any) => {
+      if (!value || typeof value !== 'object') return
+      const mediaId = typeof value.mediaId === 'string' ? value.mediaId.trim() : ''
+      if (!mediaId || mediaId.length > 2048) return
+      const messageId = typeof value.messageId === 'string' && value.messageId.trim()
+        ? value.messageId.trim()
+        : event.message_id
+      const conversationId = typeof value.conversationId === 'string' && value.conversationId.trim()
+        ? value.conversationId.trim()
+        : event.conversation_id
+      const key = `${messageId}\0${mediaId}`
+      if (seen.has(key)) return
+      seen.add(key)
+      const label = typeof value.label === 'string' && value.label ? value.label : undefined
+      refs.push({
+        mediaId,
+        messageId,
+        conversationId,
+        ...(label ? { label } : {})
+      })
+    }
+    for (const ref of extractMediaRefs(event)) add(ref)
+    if (Array.isArray(event.mediaRefs)) for (const ref of event.mediaRefs) add(ref)
+    return refs.slice(0, 12)
+  }
+
+  const deliverEventToRule = async (
+    rule: Rule,
+    rawEvent: unknown,
+    options: { skipFilter?: boolean; simulated?: boolean } = {}
+  ): Promise<{ ok: true; job: Job } | { ok: false; error: string; matched?: boolean }> => {
+    const event = normalizeEvent(rawEvent)
+    if (!event) return { ok: false, error: '事件格式异常，无法投递' }
+    const aiPrefix = resolveAiReplyPrefix(config)
+    if (options.simulated) {
+      const matchInfo = evaluateEvent(rule, event, { aiReplyPrefix: aiPrefix })
+      if (!matchInfo.matched) return { ok: false, error: '模拟消息不满足规则触发条件' }
+      const question = matchInfo.accepted || cleanMessageContent(event.content) || event.content
+      const outcome = await createJobRecord(rule, event, question, {
+        sourceMessageIds: [event.message_id],
+        mediaRefs: collectReplayMediaRefs(event),
+        quoted: extractQuotedInfo(event),
+        simulated: true
+      })
+      if (!outcome.created) return { ok: false, error: replayFailureText(outcome.reason), matched: true }
+      return { ok: true, job: outcome.job }
+    }
+    const safety = eventSafetyReason(event, { aiReplyPrefix: aiPrefix })
+    if (safety === 'ai-tag') return { ok: false, error: 'AI 回复标记消息不会补投（防循环）' }
+    if (safety === 'invalid') return { ok: false, error: '事件字段不完整，无法补投' }
+    if (selfOpenId && event.sender_open_dingtalk_id === selfOpenId) {
+      return { ok: false, error: '自己发送的消息不会补投（防循环）' }
+    }
+    if (event.simulated === true) return { ok: false, error: '模拟消息不能用于补投' }
+    if (!options.skipFilter) {
+      const filter = evaluateRuleFilter(rule, event.content)
+      if (filter.filtered) return { ok: false, error: '消息仍会被当前规则预过滤拦截，无法投递' }
+    }
+    const matchInfo = evaluateEvent(rule, event, { aiReplyPrefix: aiPrefix })
+    if (!matchInfo.matched) {
+      const reasonLabel = REJECTION_REASON_LABELS[matchInfo.reason ?? ''] || matchInfo.reason || '未匹配'
+      return { ok: false, error: `消息不满足规则当前触发条件（${reasonLabel}）` }
+    }
+    const question = matchInfo.accepted || cleanMessageContent(event.content) || event.content
+    const outcome = await createJobRecord(rule, event, question, {
+      sourceMessageIds: [event.message_id],
+      mediaRefs: collectReplayMediaRefs(event),
+      quoted: extractQuotedInfo(event)
+    })
+    if (!outcome.created) return { ok: false, error: replayFailureText(outcome.reason), matched: true }
+    return { ok: true, job: outcome.job }
+  }
+
   const bufferedFromEvent = (event: any): BufferedEvent => ({
     messageId: event.message_id,
     conversationId: event.conversation_id,
@@ -1925,16 +2068,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       for (const ruleId of ruleIds) {
         const rule = config.rules.find(item => item.id === ruleId && item.enabled)
         if (!rule) continue
-        const result = evaluateEvent(rule, event, { aiReplyPrefix: resolveAiReplyPrefix(config) })
-        if (result.matched) {
-          const question = result.accepted || cleanMessageContent(event.content) || event.content
-          await createJobRecord(rule, event, question, {
-            simulated: true,
-            mediaRefs: extractMediaRefs(event).slice(0, 12),
-            sourceMessageIds: [event.message_id]
-          })
-          return
-        }
+        const outcome = await deliverEventToRule(rule, event, { simulated: true })
+        if (outcome.ok || outcome.matched) return
       }
       pushDiagnosis(event, diagnoseUnmatched(event))
       return
@@ -2571,9 +2706,80 @@ export default async function activate(orca: OrcaWorkerApi) {
       ? Math.min(input.limit, MAX_FILTERED_RECORDS)
       : MAX_FILTERED_RECORDS
     return {
-      records: filteredRecords.slice(0, limit).map(entry => ({ ...entry })),
+      records: filteredRecords.slice(0, limit).map(entry => ({ ...entry, canReplay: filteredCanReplay(entry) })),
       total: filteredRecords.length
     }
+  })
+
+  orca.panels.handle('bridge.replayFiltered', async input => {
+    await expireRules()
+    const force = input?.force === true
+    const all = input?.all === true
+    const messageIds = Array.isArray(input?.messageIds)
+      ? [...new Set(input.messageIds
+        .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+        .map(id => id.trim().slice(0, 128)))]
+      : []
+    if (!all && !messageIds.length) throw new Error('请选择要补投的拦截记录')
+    const targets: Array<{ messageId: string; record?: FilteredEntry }> = all
+      ? filteredRecords
+        .filter(record => force || !record.replayedAt)
+        .map(record => ({ messageId: record.messageId, record }))
+      : messageIds.map(messageId => ({
+        messageId,
+        record: filteredRecords.find(record => record.messageId === messageId)
+      }))
+    const results: ReplayFilteredItem[] = []
+    let changed = false
+    for (const { messageId, record } of targets) {
+      if (!record) {
+        results.push({ messageId, ok: false, error: '未找到该拦截记录' })
+        continue
+      }
+      const identity = { messageId: record.messageId, ruleId: record.ruleId }
+      if (!force && record.replayedAt) {
+        results.push({ ...identity, ok: true, skipped: true, message: '此前已补投' })
+        continue
+      }
+      const failed = (error: string) => {
+        record.replayError = error
+        changed = true
+        results.push({ ...identity, ok: false, error })
+      }
+      const snapshot = record.eventSnapshot
+      if (!snapshot || snapshot.truncated === true) {
+        failed('该记录未保存完整原文，请到钉钉查看原消息')
+        continue
+      }
+      const rule = config.rules.find(item => item.id === record.ruleId)
+      if (!rule) {
+        failed('对应规则不存在或已删除，无法补投')
+        continue
+      }
+      if (!rule.enabled || isRuleExpired(rule)) {
+        failed('对应规则已停用或已到期，无法补投')
+        continue
+      }
+      try {
+        const outcome = await deliverEventToRule(rule, snapshot, { skipFilter: true })
+        if (!outcome.ok) {
+          failed(outcome.error)
+          continue
+        }
+        record.replayedAt = new Date().toISOString()
+        record.replayError = null
+        changed = true
+        results.push({ ...identity, ok: true, jobId: outcome.job.id })
+      } catch (error) {
+        failed(cleanErrorText(error))
+      }
+    }
+    if (changed) {
+      try { await persistFiltered() } catch {}
+      post()
+    }
+    const okCount = results.filter(item => item.ok).length
+    return { results, okCount, failCount: results.length - okCount }
   })
 
   orca.panels.handle('bridge.clearFiltered', async () => {
@@ -2952,35 +3158,6 @@ export default async function activate(orca: OrcaWorkerApi) {
       .slice(-AGGREGATION.maxBufferMessages)
     if (kept.length) recentMessages.set(key, kept)
     else recentMessages.delete(key)
-  }
-
-  const collectReplayMediaRefs = (event: any): MediaRef[] => {
-    const refs: MediaRef[] = []
-    const seen = new Set<string>()
-    const add = (value: any) => {
-      if (!value || typeof value !== 'object') return
-      const mediaId = typeof value.mediaId === 'string' ? value.mediaId.trim() : ''
-      if (!mediaId || mediaId.length > 2048) return
-      const messageId = typeof value.messageId === 'string' && value.messageId.trim()
-        ? value.messageId.trim()
-        : event.message_id
-      const conversationId = typeof value.conversationId === 'string' && value.conversationId.trim()
-        ? value.conversationId.trim()
-        : event.conversation_id
-      const key = `${messageId}\0${mediaId}`
-      if (seen.has(key)) return
-      seen.add(key)
-      const label = typeof value.label === 'string' && value.label ? value.label : undefined
-      refs.push({
-        mediaId,
-        messageId,
-        conversationId,
-        ...(label ? { label } : {})
-      })
-    }
-    for (const ref of extractMediaRefs(event)) add(ref)
-    if (Array.isArray(event.mediaRefs)) for (const ref of event.mediaRefs) add(ref)
-    return refs.slice(0, 12)
   }
 
   const manualJobFailureText = (reason: string) => {

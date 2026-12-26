@@ -73,7 +73,17 @@ export type DiagnosticEntry = {
 }
 export type FilteredEntry = {
   messageId: string; ruleId: string; conversation: string; senderName: string
-  reason: string; preview: string; filteredAt: string
+  reason: string; reasonCode?: 'deploy-broadcast' | 'exclude-pattern'
+  pattern?: string; preview: string; filteredAt: string
+  eventSnapshot?: (Record<string, unknown> & { truncated?: boolean }) | null
+  replayedAt?: string | null; replayError?: string | null; canReplay?: boolean
+}
+export type ReplayFilteredItem = {
+  messageId: string; ruleId?: string; ok: boolean; skipped?: boolean
+  message?: string; error?: string; jobId?: string
+}
+export type ReplayFilteredResult = {
+  results: ReplayFilteredItem[]; okCount: number; failCount: number
 }
 export type InspectResult = {
   profiles: ProfileOption[]
@@ -144,6 +154,10 @@ declare module 'orca' {
     'bridge.upsertRule': { input: UpsertRuleInput; output: UpsertRuleResult }
     'bridge.removeRule': { input: RemoveRuleInput; output: RemoveRuleResult }
     'bridge.listFiltered': { input?: { limit?: number }; output: { records: FilteredEntry[]; total: number } }
+    'bridge.replayFiltered': {
+      input?: { messageIds?: string[]; all?: boolean; force?: boolean }
+      output: ReplayFilteredResult
+    }
     'bridge.clearFiltered': { output: Snapshot }
   }
   interface PluginPanelEvents { 'bridge.changed': Snapshot; 'bridge.navigate': { tab: string } }

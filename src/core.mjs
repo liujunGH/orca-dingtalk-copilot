@@ -21,7 +21,10 @@ export const MAX_PREFIXES = 20
 export const MAX_EXCLUDE_WORDS = 20
 export const MAX_EXCLUDE_WORDS_CHARS = 512
 export const MAX_EXCLUDE_PATTERN_CHARS = 256
+export const MIN_EXCLUDE_PATTERN_CHARS = 12
 export const MAX_FILTERED_RECORDS = 50
+export const MAX_FILTERED_PREVIEW_CHARS = 200
+export const MAX_FILTERED_SNAPSHOT_CHARS = 20000
 export const MAX_DIAGNOSTICS = 50
 export const MAX_DIAGNOSTIC_CONTENT_CHARS = MAX_MESSAGE_CHARS
 export const MAX_DIAGNOSTIC_PAYLOAD_BYTES = 128 * 1024
@@ -36,13 +39,30 @@ export const RULE_FILTER_REASON_LABELS = {
   'exclude-pattern': '排除正则'
 }
 
-const DEPLOY_TITLE_RE = /【[^】\r\n]{0,80}部署完成[^】\r\n]*】/
-const DEPLOY_MERGE_TITLE_RE = /【合并部署(?:[｜|:：\s][^】\r\n]*)?】/
-const DEPLOY_CARD_RE = /消息\s*id\s*[:：][\s\S]{0,200}?【[^】\r\n]{1,80}】[ \t]*(?:TEST|UAT|测试|预发|生产|开发)(?:[/／](?:TEST|UAT|测试|预发|生产|开发))*[ \t]*部署完成/i
+const DEPLOY_CARD_HEAD_RE = /消息\s*id\s*[:：]/i
+const DEPLOY_CARD_HEAD_WINDOW = 120
+const DEPLOY_DONE_TITLE_RE = /【[^】\r\n]{1,60}】[ \t]*(?:TEST|UAT|测试|预发)(?:[/／](?:TEST|UAT|测试|预发))?[ \t]*部署完成(?:[ \t]*\*\*)?[ \t]*(?:\r?\n|$)/i
+const DEPLOY_PROJECT_FIELD_RE = /(?:\*\*)?项目(?:\*\*)?[ \t]*[:：]/
+const DEPLOY_DONE_FIELD_RE = /(?:\*\*)?(?:环境|完成时间|任务|迭代|分支|提交|发布单元)(?:\*\*)?[ \t]*[:：]/
+const DEPLOY_MERGE_TITLE_RE = /【合并部署[ \t]*[｜|][ \t]*(?:TEST|UAT|测试|预发)(?:[/／](?:TEST|UAT|测试|预发))?】/i
+const DEPLOY_MERGE_FIELD_RES = [
+  /(?:\*\*)?来源分支\s*[\/／]\s*版本(?:\*\*)?[ \t]*[:：]/,
+  /(?:\*\*)?目标分支(?:\*\*)?[ \t]*[:：]/,
+  /(?:\*\*)?执行动作(?:\*\*)?[ \t]*[:：]/,
+  /(?:\*\*)?发布结果(?:\*\*)?[ \t]*[:：]/,
+  /WOS[ \t]*任务/i
+]
 
 export function isDeployBroadcast(content) {
   if (typeof content !== 'string' || !content.trim()) return false
-  return DEPLOY_TITLE_RE.test(content) || DEPLOY_MERGE_TITLE_RE.test(content) || DEPLOY_CARD_RE.test(content)
+  if (!DEPLOY_CARD_HEAD_RE.test(content.slice(0, DEPLOY_CARD_HEAD_WINDOW))) return false
+  if (DEPLOY_DONE_TITLE_RE.test(content) && DEPLOY_PROJECT_FIELD_RE.test(content) && DEPLOY_DONE_FIELD_RE.test(content)) {
+    return true
+  }
+  if (DEPLOY_MERGE_TITLE_RE.test(content) && DEPLOY_MERGE_FIELD_RES.filter(re => re.test(content)).length >= 2) {
+    return true
+  }
+  return false
 }
 
 export function evaluateRuleFilter(rule, content) {
@@ -537,6 +557,9 @@ function normalizedRule(rule) {
     if (/[\0\r\n]/.test(pattern)) throw new Error('排除正则不能包含换行或控制字符')
     const { error } = parseTriggerRegex(pattern)
     if (error) throw new Error(`排除正则无效：${error}`)
+    if (pattern.length < MIN_EXCLUDE_PATTERN_CHARS) {
+      throw new Error(`排除正则至少 ${MIN_EXCLUDE_PATTERN_CHARS} 个字符，请写完整长句或多特征正则，避免短词误伤正常消息`)
+    }
     return pattern
   })
   const excludeWords = rule.excludeWords ?? ''

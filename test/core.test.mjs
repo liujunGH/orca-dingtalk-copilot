@@ -21,7 +21,7 @@ import {
   AI_REPLY_PREFIX, MAX_AI_REPLY_PREFIX_CHARS, resolveAiReplyPrefix, formatAiReply, isAiReplyContent,
   parseExcludeWords, findExcludedWord, containsInternalMarker, containsNoReplyMarker,
   parseNoReplyDirective, parseReplyEnvelope, parseFixReplyEnvelope, buildFixChatTitle,
-  MAX_RULES, MAX_EXCLUDE_PATTERN_CHARS, isDeployBroadcast, evaluateRuleFilter,
+  MAX_RULES, MAX_EXCLUDE_PATTERN_CHARS, MIN_EXCLUDE_PATTERN_CHARS, isDeployBroadcast, evaluateRuleFilter,
   isTemporaryRule, summarizeRules, selectMatchedRule
 } from '../src/core.mjs'
 
@@ -1274,13 +1274,13 @@ test('MAX_RULES allows 200 rules and normalizes priority/exclusive/filter fields
     rules: [{
       ...base, id: 'custom',
       priority: -2.5, exclusive: true, blockDeployBroadcast: false,
-      excludePatterns: ['  ^巡检  ', '/foo/i']
+      excludePatterns: ['  ^巡检\\s*播报\\s*例行通知  ', '/^foo\\s+bar\\s+baz/i']
     }]
   }).rules[0]
   assert.equal(custom.priority, -2.5)
   assert.equal(custom.exclusive, true)
   assert.equal(custom.blockDeployBroadcast, false)
-  assert.deepEqual(custom.excludePatterns, ['^巡检', '/foo/i'])
+  assert.deepEqual(custom.excludePatterns, ['^巡检\\s*播报\\s*例行通知', '/^foo\\s+bar\\s+baz/i'])
 
   for (const priority of ['1', true, null, Infinity, NaN]) {
     assert.throws(() => validateConfig({
@@ -1301,6 +1301,16 @@ test('MAX_RULES allows 200 rules and normalizes priority/exclusive/filter fields
       ...defaults, profile: 'corp:user', rules: [{ ...base, id: 'bad', excludePatterns: [pattern] }]
     }), /排除正则/)
   }
+  assert.equal(MIN_EXCLUDE_PATTERN_CHARS, 12)
+  for (const pattern of ['巡检', '^巡检', 'foo', '/foo/i', 'a'.repeat(11)]) {
+    assert.throws(() => validateConfig({
+      ...defaults, profile: 'corp:user', rules: [{ ...base, id: 'bad', excludePatterns: [pattern] }]
+    }), /排除正则至少 12 个字符，请写完整长句或多特征正则，避免短词误伤正常消息/)
+  }
+  assert.deepEqual(validateConfig({
+    ...defaults, profile: 'corp:user',
+    rules: [{ ...base, id: 'ok', excludePatterns: ['a'.repeat(12)] }]
+  }).rules[0].excludePatterns, ['a'.repeat(12)])
 
   const migrated = migrateLegacyConfig({ rules: [{ ...rule, id: 'old', priority: undefined, exclusive: undefined, blockDeployBroadcast: undefined, excludePatterns: undefined }] })
   assert.equal(migrated.rules[0].priority, 0)
@@ -1350,21 +1360,34 @@ test('selectMatchedRule keeps first-match behavior without exclusive and applies
 
 test('deploy broadcast detection matches card titles without touching normal discussion', () => {
   for (const card of [
-    '消息id：**4844f38e-696c-4c0b-98c3-5ae97696c0b3**  \n**【aps-new-vue】TEST 部署完成**  ',
-    '消息id：abc  \n**【aps-new-vue】UAT 部署完成**',
-    '消息id：**afb9c7ee-504c-40ff-a0ca-42af274c4c6e**  \n**【合并部署｜TEST】完成安全修复并统一 Vue 版本**  ',
-    '【合并部署｜UAT】拆分导入记录与操作记录弹窗',
-    '【aps-new-vue 部署完成】',
-    '【例行 部署完成】'
+    '消息id：**4844f38e-696c-4c0b-98c3-5ae97696c0b3**  \n**【aps-new-vue】TEST 部署完成**  \n- **项目**：aps-new-vue- **环境**：TEST（测试中）- **迭代**：IT2611110940364- **分支**：origin/test- **提交**：7359c0621f07- **发布单元 aps-new-vue**：apsnew-ui-web #114- **完成时间**：2026-12-24 17:47:30- **任务**：TASK-01MAKQ1X4E09AHPKTZCVZ7N7D0',
+    '消息id：abc  \n**【aps-new-vue】UAT 部署完成**  \n- **项目**：aps-new-vue\n- **环境**：UAT（UAT）\n- **完成时间**：2026-12-25 18:24:05',
+    '消息id：abc\n**【aps-new-vue】测试 部署完成**\n- **项目**：aps-new-vue\n- **任务**：TASK-1',
+    '消息id：abc\n**【aps-new-vue】预发 部署完成\n- **项目**：aps-new-vue\n- **环境**：预发',
+    '用户在约 8 秒内连续发送了 2 条消息（按时间顺序）：\n[消息 1 · 19:02:26]\n消息id：**d1e11606-6ff5-430d-9fff-20ca4c2fe592**  \n**【aps-new-vue】TEST 部署完成**  \n- **项目**：aps-new-vue- **环境**：TEST（测试中）\n[消息 2 · 19:02:33]\n消息id：8c15e658  \n**【合并部署｜TEST】拆分导入记录与操作记录弹窗**  \n**来源分支/版本：** aps-v1.0.2（b1b1d60）  \n**目标分支：** test（合并提交 004af0f）',
+    '消息id：**afb9c7ee-504c-40ff-a0ca-42af274c4c6e**  \n**【合并部署｜TEST】完成安全修复并统一 Vue 版本**  \n**来源分支/版本：** aps-v1.0.2（**afd73c9**）  \n**目标分支：** test（合并提交 **7359c06**）  \n**执行动作：** 已合入远程 origin/test，并完成 TEST 环境构建部署  \n**发布结果：** WOS 任务 **TASK-01MAKQ1X4E09AHPKTZCVZ7N7D0** 成功',
+    '消息id：abc  \n**【合并部署｜UAT】拆分导入记录与操作记录弹窗**  \n**来源分支/版本：** aps-v1.0.2\n**目标分支：** uat',
+    '消息id：abc\n**【合并部署|TEST】标题**\n**执行动作：** 已合入远程 origin/test\n**发布结果：** WOS 任务 TASK-1 成功'
   ]) {
     assert.equal(isDeployBroadcast(card), true, card)
   }
   for (const normal of [
-    '刚才部署完成不了',
+    '【合并部署】这个方案大家怎么看',
+    '【aps-new】TEST 部署完成后联调发现接口 500',
+    '【提报口径】部署完成前需要先确认参数',
+    '刚才部署完成不了，帮我看下日志',
+    '消息id：123 【合并部署】',
     '部署完成后我们发现个问题',
     '【联调回复｜TEST｜已适配】部署完成后我们发现个问题',
     '【联调回复｜TEST｜已适配待验收】审批指标禁空与品类写入提示',
     '我们讨论一下部署完成后的回归测试',
+    '【aps-new-vue 部署完成】',
+    '【例行 部署完成】',
+    '消息id：abc\n**【合并部署｜TEST】这个方案大家怎么看**',
+    '消息id：abc\n**【aps-new-vue】TEST 部署完成后联调发现问题**\n- **项目**：aps-new-vue\n- **环境**：TEST',
+    '消息id：abc\n**【aps-new-vue】TEST 部署完成**\n- **环境**：TEST',
+    '消息id：abc\n**【合并部署｜TEST】只有单字段**\n**目标分支：** test',
+    '消息id：`8f64f713-5300-44c0-afca-67ac92f2aac4`\n**通知对象：** @尔岚 \n\n### 【联调确认｜计划单生成】品类「合并单据」「解除合并」后端是否需补齐\n\n**背景/现状：** 前端已开放',
     ''
   ]) {
     assert.equal(isDeployBroadcast(normal), false, normal)
@@ -1372,7 +1395,7 @@ test('deploy broadcast detection matches card titles without touching normal dis
 })
 
 test('evaluateRuleFilter applies deploy blocking and excludePatterns per rule', () => {
-  const card = '消息id：abc\n**【aps-new-vue】TEST 部署完成**'
+  const card = '消息id：abc\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST'
   assert.equal(evaluateRuleFilter(rule, card).filtered, true)
   assert.equal(evaluateRuleFilter({ ...rule, blockDeployBroadcast: false }, card).filtered, false)
   assert.equal(evaluateRuleFilter({ ...rule, excludePatterns: ['^巡检\\s*播报'] }, '巡检 播报 内容').reason, 'exclude-pattern')

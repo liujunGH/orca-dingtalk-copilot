@@ -64,6 +64,7 @@ export const MAX_PREFIXES = 20
 export const MAX_EXCLUDE_WORDS = 20
 export const MAX_EXCLUDE_WORDS_CHARS = 512
 export const MAX_EXCLUDE_PATTERN_CHARS = 256
+export const MIN_EXCLUDE_PATTERN_CHARS = 12
 export const MAX_TARGETS = 20
 export const MAX_REPLY_PROMPT_CHARS = 1000
 export const MAX_RULES = 200
@@ -309,7 +310,11 @@ export function validateRuleDraft(rule) {
           continue
         }
         const regexError = validateTriggerRegex(pattern)
-        if (regexError) issues.push(`排除正则无效：${regexError}`)
+        if (regexError) {
+          issues.push(`排除正则无效：${regexError}`)
+        } else if (pattern.length < MIN_EXCLUDE_PATTERN_CHARS) {
+          issues.push(`排除正则至少 ${MIN_EXCLUDE_PATTERN_CHARS} 个字符，请写完整长句或多特征正则，避免短词误伤正常消息。`)
+        }
       }
     }
   }

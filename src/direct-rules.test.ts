@@ -597,7 +597,7 @@ test('exclusive winner does not get folded into another rule active aggregation 
 test('deploy broadcast and excludePatterns filter before aggregation, persist filtered records, and can be cleared', async () => {
   const { directory, binary } = await createDirectFixture()
   const rule = execRule('r_filter', '报错, 部署, 巡检', {
-    excludePatterns: ['^巡检\\s*播报']
+    excludePatterns: ['^巡检\\s*播报\\s*[\\s\\S]+']
   })
   const host = mockHost({ storage: { config: baseConfig(binary, [rule], { labels: { 'cid-filter': '过滤测试群' } }) } })
   const worker = await mountWorker(main, { host })
@@ -611,7 +611,7 @@ test('deploy broadcast and excludePatterns filter before aggregation, persist fi
 
       await emitEvent(binary, {
         message_id: 'flt-deploy-1', conversation_id: 'cid-filter', sender: '调度机器人',
-        content: '消息id：**4844f38e-696c-4c0b-98c3-5ae97696c0b3**  \n**【aps-new-vue】TEST 部署完成**  '
+        content: '消息id：**4844f38e-696c-4c0b-98c3-5ae97696c0b3**  \n**【aps-new-vue】TEST 部署完成**  \n- **项目**：aps-new-vue- **环境**：TEST（测试中）- **完成时间**：2026-12-24 17:47:30'
       })
       let state: any
       await waitUntil(async () => {
@@ -623,7 +623,15 @@ test('deploy broadcast and excludePatterns filter before aggregation, persist fi
       assert.equal(deployEntry.conversation, 'cid-filter')
       assert.equal(deployEntry.senderName, '调度机器人')
       assert.match(deployEntry.reason, /部署播报/)
-      assert.ok(deployEntry.preview.length <= 120)
+      assert.equal(deployEntry.reasonCode, 'deploy-broadcast')
+      assert.equal(deployEntry.pattern, '')
+      assert.equal(deployEntry.replayedAt, null)
+      assert.equal(deployEntry.replayError, null)
+      assert.equal(deployEntry.canReplay, true)
+      assert.equal(deployEntry.eventSnapshot.message_id, 'flt-deploy-1')
+      assert.equal(deployEntry.eventSnapshot.conversation_id, 'cid-filter')
+      assert.match(String(deployEntry.eventSnapshot.content), /项目/)
+      assert.ok(deployEntry.preview.length <= 200)
       assert.match(deployEntry.preview, /部署完成/)
       assert.ok(Number.isFinite(Date.parse(deployEntry.filteredAt)))
       assert.equal(state.jobs.length, 0)
@@ -647,6 +655,10 @@ test('deploy broadcast and excludePatterns filter before aggregation, persist fi
       const patternEntry = state.filtered.find((entry: any) => entry.messageId === 'flt-pattern-1')
       assert.match(patternEntry.reason, /排除正则/)
       assert.match(patternEntry.reason, /\^巡检/)
+      assert.equal(patternEntry.reasonCode, 'exclude-pattern')
+      assert.equal(patternEntry.pattern, '^巡检\\s*播报\\s*[\\s\\S]+')
+      assert.equal(patternEntry.canReplay, true)
+      assert.equal(patternEntry.eventSnapshot.message_id, 'flt-pattern-1')
       assert.equal(state.jobs.length, 1)
 
       const listed: any = await worker.request('bridge.listFiltered')
@@ -695,7 +707,7 @@ test('blockDeployBroadcast false allows deploy cards and untriggered deploy card
 
       await emitEvent(binary, {
         message_id: 'allow-deploy-1', conversation_id: 'cid-allow', sender: 'Alice',
-        content: '消息id：allow-1\n**【aps-new-vue】TEST 部署完成**'
+        content: '消息id：allow-1\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST'
       })
       let state: any
       await waitUntil(async () => {
@@ -709,7 +721,7 @@ test('blockDeployBroadcast false allows deploy cards and untriggered deploy card
 
       await emitEvent(binary, {
         message_id: 'untri-deploy-1', conversation_id: 'cid-lookback', sender: 'Bob',
-        content: '消息id：untri-1\n**【aps-new-vue】TEST 部署完成**'
+        content: '消息id：untri-1\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST'
       })
       await delay(120)
       await emitEvent(binary, { message_id: 'normal-lookback-1', conversation_id: 'cid-lookback', sender: 'Bob', content: '报错 只看正常内容' })
@@ -766,7 +778,7 @@ test('direct prompt includes quotedText and optional quoted sender before user q
 
 test('invalid priority, exclusive and excludePatterns are rejected without changing stored config', async () => {
   const { directory, binary } = await createDirectFixture()
-  const initial = execRule('r1', '报错', { priority: 2, exclusive: false, blockDeployBroadcast: true, excludePatterns: ['^巡检'] })
+  const initial = execRule('r1', '报错', { priority: 2, exclusive: false, blockDeployBroadcast: true, excludePatterns: ['^巡检\\s*播报\\s*[\\s\\S]+'] })
   const host = mockHost({ storage: { config: baseConfig(binary, [initial]) } })
   const worker = await mountWorker(main, { host })
   try {
@@ -777,7 +789,8 @@ test('invalid priority, exclusive and excludePatterns are rejected without chang
       [{ id: 'r1', blockDeployBroadcast: 'no' }, /部署播报拦截开关需为布尔值/],
       [{ id: 'r1', excludePatterns: ['['] }, /排除正则无效/],
       [{ id: 'r1', excludePatterns: ['(a+)+'] }, /排除正则无效/],
-      [{ id: 'r1', excludePatterns: [''] }, /排除正则不能为空/]
+      [{ id: 'r1', excludePatterns: [''] }, /排除正则不能为空/],
+      [{ id: 'r1', excludePatterns: ['^巡检'] }, /排除正则至少 12 个字符/]
     ]
     for (const [patch, expected] of attempts) {
       let message = ''
@@ -797,7 +810,7 @@ test('invalid priority, exclusive and excludePatterns are rejected without chang
     assert.equal(listed.rules[0].priority, 2)
     assert.equal(listed.rules[0].exclusive, false)
     assert.equal(listed.rules[0].blockDeployBroadcast, true)
-    assert.deepEqual(listed.rules[0].excludePatterns, ['^巡检'])
+    assert.deepEqual(listed.rules[0].excludePatterns, ['^巡检\\s*播报\\s*[\\s\\S]+'])
   } finally {
     await worker.deactivate()
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
@@ -806,7 +819,7 @@ test('invalid priority, exclusive and excludePatterns are rejected without chang
 
 test('filtered records roll at 50 newest-first', async () => {
   const { directory, binary } = await createDirectFixture()
-  const host = mockHost({ storage: { config: baseConfig(binary, [execRule('r_roll', '巡检', { excludePatterns: ['^巡检'] })]) } })
+  const host = mockHost({ storage: { config: baseConfig(binary, [execRule('r_roll', '巡检', { excludePatterns: ['^巡检\\s*[\\s\\S]+'] })]) } })
   const worker = await mountWorker(main, { host })
   try {
     await withFastAggregation(async () => {
@@ -830,6 +843,311 @@ test('filtered records roll at 50 newest-first', async () => {
       const stored = (host.data().storage as any)['filtered.v1']
       assert.equal(stored.length, 50)
       assert.equal(state.jobs.length, 0)
+    })
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('replayFiltered delivers full snapshot past the prefilter to the rule current targetChatId and skips repeats', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const rule = execRule('r_replay', '报错, 部署, 巡检', {
+    targetChatId: 'target-chat-1',
+    excludePatterns: ['^巡检\\s*播报\\s*[\\s\\S]+']
+  })
+  const host = mockHost({ storage: { config: baseConfig(binary, [rule]) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_replay === 'ready'
+      }, 800, 25)
+
+      const card = '消息id：**full-snapshot-1**\n**【aps-new-vue】TEST 部署完成**\n- **项目**：aps-new-vue\n- **环境**：TEST（测试中）\n- **任务**：TASK-REPLAY-1'
+      await emitEvent(binary, {
+        message_id: 'flt-replay-1', conversation_id: 'cid-replay', sender: '调度机器人', content: card
+      })
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return (state.filtered || []).some((entry: any) => entry.messageId === 'flt-replay-1')
+      }, 800, 25)
+      const entry = state.filtered.find((item: any) => item.messageId === 'flt-replay-1')
+      assert.equal(entry.reasonCode, 'deploy-broadcast')
+      assert.equal(entry.canReplay, true)
+      assert.equal(entry.replayedAt, null)
+      assert.equal(entry.replayError, null)
+      assert.equal(entry.eventSnapshot.content, card)
+      assert.equal(entry.eventSnapshot.message_id, 'flt-replay-1')
+      assert.equal(entry.eventSnapshot.conversation_id, 'cid-replay')
+      assert.equal(entry.eventSnapshot.truncated, undefined)
+      assert.equal(state.jobs.length, 0)
+      assert.equal(await fileText(binary + '.send'), '')
+
+      const listed: any = await worker.request('bridge.listFiltered')
+      assert.equal(listed.records[0].canReplay, true)
+      assert.equal(listed.records[0].eventSnapshot.content, card)
+      const stored = (host.data().storage as any)['filtered.v1']
+      assert.equal(stored[0].eventSnapshot.content, card)
+      assert.equal(stored[0].replayedAt, null)
+
+      const updated: any = await worker.request('bridge.upsertRule', {
+        rule: { id: 'r_replay', targetChatId: 'target-chat-2' },
+        autoStart: false
+      })
+      assert.equal(updated.rule.targetChatId, 'target-chat-2')
+
+      const replayed: any = await worker.request('bridge.replayFiltered', { messageIds: ['flt-replay-1'] })
+      assert.equal(replayed.okCount, 1)
+      assert.equal(replayed.failCount, 0)
+      assert.equal(replayed.results[0].ok, true)
+      assert.equal(replayed.results[0].ruleId, 'r_replay')
+      assert.match(String(replayed.results[0].jobId), /^[a-f0-9]{64}$/)
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.some((job: any) => job.message === 'flt-replay-1' && job.status === 'executed')
+      }, 900, 25)
+      const job = state.jobs.find((item: any) => item.message === 'flt-replay-1')
+      assert.equal(job.ruleId, 'r_replay')
+      assert.equal(job.sessionChat, 'target-chat-2')
+      assert.match(job.question, /部署完成/)
+      const sends = await fileLines(binary + '.send')
+      assert.equal(sends.length, 1)
+      assert.equal(sends[0].args[sends[0].args.indexOf('--chat') + 1], 'target-chat-2')
+      assert.match(String(sends[0].text), /full-snapshot-1/)
+
+      const afterList: any = await worker.request('bridge.listFiltered')
+      const after = afterList.records.find((item: any) => item.messageId === 'flt-replay-1')
+      assert.ok(Number.isFinite(Date.parse(after.replayedAt)))
+      assert.equal(after.replayError, null)
+      assert.equal(after.canReplay, true)
+      assert.ok(Number.isFinite(Date.parse((host.data().storage as any)['filtered.v1'][0].replayedAt)))
+
+      const again: any = await worker.request('bridge.replayFiltered', { messageIds: ['flt-replay-1'] })
+      assert.deepEqual(again, {
+        results: [{ messageId: 'flt-replay-1', ruleId: 'r_replay', ok: true, skipped: true, message: '此前已补投' }],
+        okCount: 1,
+        failCount: 0
+      })
+      const allAgain: any = await worker.request('bridge.replayFiltered', { all: true })
+      assert.deepEqual(allAgain, { results: [], okCount: 0, failCount: 0 })
+      await delay(80)
+      assert.equal((await fileLines(binary + '.send')).length, 1)
+      state = await worker.request('bridge.state')
+      assert.equal(state.jobs.length, 1)
+    })
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('replayFiltered bypasses excludePatterns and reports disabled, unmatched, removed and missing records', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const host = mockHost({
+    storage: {
+      config: baseConfig(binary, [
+        execRule('r_excl', '巡检', { targetChatId: 'target-chat-1', excludePatterns: ['^巡检\\s*播报\\s*[\\s\\S]+'] }),
+        execRule('r_rule', '报错', { targetChatId: 'target-chat-1', excludePatterns: ['^报错\\s*待处理\\s*[\\s\\S]+'] })
+      ])
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_excl === 'ready' && state.listeners.r_rule === 'ready'
+      }, 800, 25)
+
+      await emitEvent(binary, {
+        message_id: 'flt-excl-1', conversation_id: 'cid-excl', sender: '巡检员', content: '巡检 播报 例行内容'
+      })
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return (state.filtered || []).some((entry: any) => entry.messageId === 'flt-excl-1')
+      }, 800, 25)
+      const exclEntry = state.filtered.find((entry: any) => entry.messageId === 'flt-excl-1')
+      assert.equal(exclEntry.reasonCode, 'exclude-pattern')
+      assert.equal(exclEntry.pattern, '^巡检\\s*播报\\s*[\\s\\S]+')
+      assert.equal(exclEntry.eventSnapshot.content, '巡检 播报 例行内容')
+      assert.equal(exclEntry.canReplay, true)
+
+      const replayed: any = await worker.request('bridge.replayFiltered', { messageIds: ['flt-excl-1'] })
+      assert.equal(replayed.okCount, 1)
+      assert.equal(replayed.failCount, 0)
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.some((job: any) => job.message === 'flt-excl-1' && job.status === 'executed')
+      }, 900, 25)
+      assert.match(state.jobs.find((job: any) => job.message === 'flt-excl-1').question, /巡检 播报 例行内容/)
+      assert.equal((await fileLines(binary + '.send')).length, 1)
+
+      await emitEvent(binary, {
+        message_id: 'flt-rule-1', conversation_id: 'cid-rule', sender: '巡检员', content: '报错 待处理 规则校验'
+      })
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return (state.filtered || []).some((entry: any) => entry.messageId === 'flt-rule-1')
+      }, 800, 25)
+
+      await worker.request('bridge.upsertRule', { rule: { id: 'r_rule', enabled: false }, autoStart: false })
+      let disabled: any = await worker.request('bridge.replayFiltered', { messageIds: ['flt-rule-1'] })
+      assert.equal(disabled.okCount, 0)
+      assert.equal(disabled.failCount, 1)
+      assert.equal(disabled.results[0].ok, false)
+      assert.match(disabled.results[0].error, /停用/)
+      let listed: any = await worker.request('bridge.listFiltered')
+      let record = listed.records.find((entry: any) => entry.messageId === 'flt-rule-1')
+      assert.match(record.replayError, /停用/)
+      assert.equal(record.replayedAt, null)
+      assert.match((host.data().storage as any)['filtered.v1'].find((entry: any) => entry.messageId === 'flt-rule-1').replayError, /停用/)
+
+      await worker.request('bridge.upsertRule', {
+        rule: { id: 'r_rule', enabled: true, prefix: '不匹配关键词', matchMode: 'contains' },
+        autoStart: false
+      })
+      const unmatched: any = await worker.request('bridge.replayFiltered', { messageIds: ['flt-rule-1'] })
+      assert.equal(unmatched.okCount, 0)
+      assert.equal(unmatched.failCount, 1)
+      assert.match(unmatched.results[0].error, /不满足规则当前触发条件/)
+      listed = await worker.request('bridge.listFiltered')
+      record = listed.records.find((entry: any) => entry.messageId === 'flt-rule-1')
+      assert.equal(record.replayedAt, null)
+      assert.match(record.replayError, /不满足规则当前触发条件/)
+
+      await worker.request('bridge.removeRule', { id: 'r_rule' })
+      const removed: any = await worker.request('bridge.replayFiltered', { messageIds: ['flt-rule-1'] })
+      assert.equal(removed.okCount, 0)
+      assert.equal(removed.failCount, 1)
+      assert.match(removed.results[0].error, /不存在|已删除/)
+      listed = await worker.request('bridge.listFiltered')
+      record = listed.records.find((entry: any) => entry.messageId === 'flt-rule-1')
+      assert.equal(record.replayedAt, null)
+      assert.match(record.replayError, /不存在|已删除/)
+
+      const missing: any = await worker.request('bridge.replayFiltered', { messageIds: ['missing-id'] })
+      assert.deepEqual(missing, {
+        results: [{ messageId: 'missing-id', ok: false, error: '未找到该拦截记录' }],
+        okCount: 0,
+        failCount: 1
+      })
+
+      const replayAll: any = await worker.request('bridge.replayFiltered', { all: true })
+      assert.equal(replayAll.results.length, 1)
+      assert.equal(replayAll.results[0].messageId, 'flt-rule-1')
+      assert.equal(replayAll.failCount, 1)
+      await delay(80)
+      assert.equal((await fileLines(binary + '.send')).length, 1)
+      state = await worker.request('bridge.state')
+      assert.equal(state.jobs.length, 1)
+    })
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('legacy and truncated filtered records stay visible but refuse replay without sending previews', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const legacy = {
+    messageId: 'legacy-1', ruleId: 'r_legacy', conversation: 'cid-legacy', senderName: '旧机器人',
+    reason: '部署播报', preview: '旧摘要只保存了前 120 字', filteredAt: '2026-12-24T00:00:00.000Z'
+  }
+  const truncated = {
+    messageId: 'trunc-1', ruleId: 'r_legacy', conversation: 'cid-legacy', senderName: '机器人',
+    reason: '排除正则：^巡检\\s*播报\\s*[\\s\\S]+', preview: '截断的摘要', filteredAt: '2026-12-24T00:01:00.000Z',
+    eventSnapshot: {
+      message_id: 'trunc-1', conversation_id: 'cid-legacy', sender_open_dingtalk_id: 'alice',
+      content: '巡检 播报 已被截断', truncated: true
+    }
+  }
+  const host = mockHost({
+    storage: {
+      config: baseConfig(binary, [execRule('r_legacy', '报错, 巡检', { targetChatId: 'target-chat-1' })]),
+      'filtered.v1': [legacy, truncated]
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const listed: any = await worker.request('bridge.listFiltered')
+    assert.equal(listed.total, 2)
+    assert.equal(listed.records[0].messageId, 'legacy-1')
+    assert.equal(listed.records[0].canReplay, false)
+    assert.equal(listed.records[0].eventSnapshot, null)
+    assert.equal(listed.records[0].reasonCode, 'deploy-broadcast')
+    assert.equal(listed.records[0].preview, '旧摘要只保存了前 120 字')
+    assert.equal(listed.records[1].messageId, 'trunc-1')
+    assert.equal(listed.records[1].canReplay, false)
+    assert.equal(listed.records[1].eventSnapshot.truncated, true)
+    assert.equal(listed.records[1].reasonCode, 'exclude-pattern')
+
+    const replayed: any = await worker.request('bridge.replayFiltered', { messageIds: ['legacy-1', 'trunc-1'] })
+    assert.equal(replayed.okCount, 0)
+    assert.equal(replayed.failCount, 2)
+    for (const result of replayed.results) {
+      assert.equal(result.ok, false)
+      assert.equal(result.error, '该记录未保存完整原文，请到钉钉查看原消息')
+    }
+    const after: any = await worker.request('bridge.listFiltered')
+    for (const record of after.records) {
+      assert.equal(record.replayedAt, null)
+      assert.equal(record.replayError, '该记录未保存完整原文，请到钉钉查看原消息')
+    }
+    const stored = (host.data().storage as any)['filtered.v1']
+    assert.ok(stored.every((entry: any) => entry.replayedAt === null))
+    assert.ok(stored.every((entry: any) => entry.replayError === '该记录未保存完整原文，请到钉钉查看原消息'))
+    const state: any = await worker.request('bridge.state')
+    assert.equal(state.jobs.length, 0)
+    assert.equal(await fileText(binary + '.send'), '')
+    assert.deepEqual((await worker.request('bridge.state')).filtered.map((entry: any) => entry.messageId), ['legacy-1', 'trunc-1'])
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('oversized filtered content is truncated to 20000 chars and marked not replayable', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const host = mockHost({
+    storage: {
+      config: baseConfig(binary, [
+        execRule('r_long', '巡检', { targetChatId: 'target-chat-1', excludePatterns: ['^巡检\\s*播报\\s*[\\s\\S]+'] })
+      ])
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_long === 'ready'
+      }, 800, 25)
+      const content = '巡检 播报 ' + '长'.repeat(21000)
+      await emitEvent(binary, { message_id: 'flt-long-1', conversation_id: 'cid-long', sender: '巡检员', content })
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return (state.filtered || []).some((entry: any) => entry.messageId === 'flt-long-1')
+      }, 1200, 25)
+      const entry = state.filtered.find((item: any) => item.messageId === 'flt-long-1')
+      assert.equal(entry.preview.length, 200)
+      assert.equal(entry.eventSnapshot.content.length, 20000)
+      assert.equal(entry.eventSnapshot.truncated, true)
+      assert.equal(entry.canReplay, false)
+      const replayed: any = await worker.request('bridge.replayFiltered', { messageIds: ['flt-long-1'] })
+      assert.equal(replayed.okCount, 0)
+      assert.equal(replayed.failCount, 1)
+      assert.equal(replayed.results[0].error, '该记录未保存完整原文，请到钉钉查看原消息')
+      await delay(80)
+      assert.equal(await fileText(binary + '.send'), '')
+      assert.equal((await worker.request('bridge.state')).jobs.length, 0)
     })
   } finally {
     await worker.deactivate()
