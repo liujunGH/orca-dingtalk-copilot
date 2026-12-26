@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Config, DiagnosticEntry, InspectResult, Job, JobCounts, PersonOption, Rule, Snapshot } from './protocol'
+import type { Config, DiagnosticEntry, FilteredEntry, InspectResult, Job, JobCounts, PersonOption, Rule, Snapshot } from './protocol'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
@@ -16,6 +16,7 @@ import {
   MAX_MESSAGE_CHARS,
   MAX_LISTENER_SCOPES,
   MAX_DIAGNOSTICS,
+  MAX_FILTERED_RECORDS,
   MAX_DIAGNOSTIC_CONTENT_CHARS,
   MAX_DIAGNOSTIC_PAYLOAD_BYTES,
   MAX_DIAGNOSTIC_PAYLOADS_BYTES,
@@ -71,7 +72,10 @@ import {
   containsInternalMarker,
   parseNoReplyDirective,
   parseReplyEnvelope,
-  parseFixReplyEnvelope
+  parseFixReplyEnvelope,
+  evaluateRuleFilter,
+  selectMatchedRule,
+  RULE_FILTER_REASON_LABELS
 } from './core.mjs'
 import {
   STORAGE_LIMITS,
@@ -215,6 +219,26 @@ export default async function activate(orca: OrcaWorkerApi) {
   let sessions: Record<string, string> = runtime.sessions
   let sessionPools: Record<string, TopicSession[]> = runtime.sessionPools || {}
   let seen: string[] = runtime.seen
+  let filteredRecords: FilteredEntry[] = []
+  try {
+    const storedFiltered = await orca.storage.get('filtered.v1')
+    if (Array.isArray(storedFiltered)) {
+      filteredRecords = storedFiltered
+        .filter(entry => entry && typeof entry === 'object' &&
+          typeof entry.messageId === 'string' && typeof entry.ruleId === 'string')
+        .slice(0, MAX_FILTERED_RECORDS)
+        .map(entry => ({
+          messageId: entry.messageId.slice(0, 128),
+          ruleId: entry.ruleId.slice(0, 64),
+          conversation: typeof entry.conversation === 'string' ? entry.conversation.slice(0, 120) : '',
+          senderName: typeof entry.senderName === 'string' ? entry.senderName.slice(0, 120) : '',
+          reason: typeof entry.reason === 'string' ? entry.reason.slice(0, 160) : '',
+          preview: typeof entry.preview === 'string' ? entry.preview.slice(0, 120) : '',
+          filteredAt: typeof entry.filteredAt === 'string' ? entry.filteredAt : new Date().toISOString()
+        }))
+    }
+  } catch {}
+  let filteredSave: Promise<void> = Promise.resolve()
   const pending: Job[] = []
   const children = new Map<string, ListenerEntry>()
   const listeners: Record<string, string> = {}
@@ -336,7 +360,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       listeners: { ...listeners },
       notice,
       autoUsageToday: jobs.filter(job => job.auto === true && new Date(job.createdAt).toDateString() === new Date().toDateString()).length,
-      diagnostics: diagnostics.map(entry => ({ ...entry }))
+      diagnostics: diagnostics.map(entry => ({ ...entry })),
+      filtered: filteredRecords.map(entry => ({ ...entry }))
     }
   }
 
@@ -385,7 +410,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     const messageId = typeof event?.message_id === 'string' && event.message_id.trim() ? event.message_id.trim().slice(0, 128) : ''
     const now = Date.now()
     if (messageId) {
-      const dedupeKey = `${messageId}\0${reason}`
+      const dedupeKey = `${messageId}\0${reason}\0${typeof extra.suggestedRuleId === 'string' ? extra.suggestedRuleId : ''}`
       const last = diagnosticSeen.get(dedupeKey)
       if (last !== undefined && now - last < DIAGNOSTIC_DEDUPE_MS) return
       diagnosticSeen.set(dedupeKey, now)
@@ -489,6 +514,43 @@ export default async function activate(orca: OrcaWorkerApi) {
     const run = saving.catch(() => {}).then(() => repository.save(copy))
     saving = run
     return run
+  }
+
+  const persistFiltered = () => {
+    const run = filteredSave.catch(() => {})
+      .then(() => orca.storage.set('filtered.v1', JSON.parse(JSON.stringify(filteredRecords))))
+    filteredSave = run
+    return run
+  }
+
+  const recordFiltered = async (
+    rule: Rule,
+    event: any,
+    filter: { reason: string; pattern?: string }
+  ) => {
+    const messageId = typeof event?.message_id === 'string' ? event.message_id.trim().slice(0, 128) : ''
+    if (!messageId) return false
+    if (filteredRecords.some(entry => entry.messageId === messageId && entry.ruleId === rule.id)) return false
+    const conversation = typeof event?.conversation_id === 'string' ? event.conversation_id.trim().slice(0, 120) : ''
+    const senderName = typeof event?.sender === 'string' && event.sender.trim()
+      ? event.sender.trim().slice(0, 120)
+      : (typeof event?.sender_open_dingtalk_id === 'string' ? event.sender_open_dingtalk_id.trim().slice(0, 120) : '')
+    const rawContent = typeof event?.content === 'string' ? event.content : ''
+    const reason = filter.reason === 'exclude-pattern'
+      ? `${RULE_FILTER_REASON_LABELS['exclude-pattern']}：${filter.pattern || ''}`
+      : RULE_FILTER_REASON_LABELS['deploy-broadcast']
+    filteredRecords.unshift({
+      messageId,
+      ruleId: rule.id,
+      conversation,
+      senderName,
+      reason,
+      preview: rawContent.replace(/\s+/g, ' ').trim().slice(0, 120),
+      filteredAt: new Date().toISOString()
+    })
+    if (filteredRecords.length > MAX_FILTERED_RECORDS) filteredRecords.length = MAX_FILTERED_RECORDS
+    try { await persistFiltered() } catch {}
+    return true
   }
 
   const upsertTopicSession = (baseKey: string, patch: {
@@ -1257,6 +1319,11 @@ export default async function activate(orca: OrcaWorkerApi) {
             : `以下附件未能自动下载：\n${media.errors.map(item => `- ${item}`).join('\n')}\n如确需截图内容，请在回复中请对方重新发送或补充文字描述。`
         )
       }
+      const quotedText = typeof job.quotedText === 'string' ? job.quotedText.trim() : ''
+      if (quotedText) {
+        const quotedSender = typeof job.quotedSender === 'string' ? job.quotedSender.trim() : ''
+        promptParts.push(`对方引用的原文（本条消息是对它的回复）：${quotedSender ? `（原消息发送人：${quotedSender}）` : ''}\n${quotedText}`)
+      }
       promptParts.push(`用户问题：\n${job.question}`)
       const conversationName = discoveredNames.get(job.profile)?.get(job.conversation) ||
         job.conversationName || config.labels?.[job.conversation] || ''
@@ -1595,7 +1662,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       mediaRefs?: MediaRef[]
       simulated?: boolean
       manualTrigger?: boolean
-      quoted?: { messageId?: string; text?: string } | null
+      quoted?: { messageId?: string; text?: string; sender?: string } | null
       beforePost?: () => void
     } = {}
   ): Promise<{ created: true; job: Job } | { created: false; reason: 'duplicate' | 'resent' | 'unknown-session' | 'queue-full' | 'storage' }> => {
@@ -1673,7 +1740,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       ...(simulated ? { simulated: true } : {}),
       ...(issueKeys.length ? { issueKeys } : {}),
       ...(typeof quoted?.messageId === 'string' && quoted.messageId ? { quotedMessageId: quoted.messageId.slice(0, 256) } : {}),
-      ...(typeof quoted?.text === 'string' && quoted.text ? { quotedText: quoted.text.slice(0, 1000) } : {})
+      ...(typeof quoted?.text === 'string' && quoted.text ? { quotedText: quoted.text.slice(0, 1000) } : {}),
+      ...(typeof quoted?.sender === 'string' && quoted.sender.trim() ? { quotedSender: quoted.sender.trim().slice(0, 256) } : {})
     }
     const senderName = typeof event.sender === 'string' ? event.sender.trim().slice(0, 256) : ''
     if (senderName) job.senderName = senderName
@@ -1809,7 +1877,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         })
       }
     }
-    let quoted: { messageId?: string; text?: string } | null = null
+    let quoted: { messageId?: string; text?: string; sender?: string } | null = null
     for (const item of [...combined].reverse()) {
       const info = extractQuotedInfo(item.event)
       if (info && (info.messageId || info.text)) {
@@ -1826,7 +1894,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       let removedDiag = false
       for (let index = diagnostics.length - 1; index >= 0; index -= 1) {
         const entry = diagnostics[index]
-        if (entry.messageId && consumed.has(entry.messageId)) {
+        if (entry.messageId && consumed.has(entry.messageId) && !entry.exclusiveSkip) {
           dropDiagnosticAt(index)
           removedDiag = true
         }
@@ -1877,40 +1945,90 @@ export default async function activate(orca: OrcaWorkerApi) {
     if (selfOpenId && event.sender_open_dingtalk_id === selfOpenId) return
     const key = aggregationKey(config.profile, event)
     const buffered = bufferedFromEvent(event)
-    let matchedRule: Rule | undefined
-    let matchInfo: ReturnType<typeof evaluateEvent> | null = null
-    for (const rule of config.rules) {
-      if (!rule.enabled) continue
+    const enabledRules = config.rules.filter(rule => rule.enabled)
+    const filters = new Map<string, { filtered: boolean; reason: string; pattern?: string }>()
+    for (const rule of enabledRules) filters.set(rule.id, evaluateRuleFilter(rule, content))
+    const filterAll = enabledRules.length > 0 && enabledRules.every(rule => filters.get(rule.id)?.filtered)
+
+    const matched: Array<{ rule: Rule; result: ReturnType<typeof evaluateEvent>; index: number }> = []
+    let filteredChanged = false
+    for (let index = 0; index < enabledRules.length; index += 1) {
+      const rule = enabledRules[index]
       const result = evaluateEvent(rule, event, { aiReplyPrefix: aiPrefix })
-      if (result.matched) {
-        matchedRule = rule
-        matchInfo = result
-        break
+      if (!result.matched) continue
+      const filter = filters.get(rule.id)
+      if (filter?.filtered) {
+        if (await recordFiltered(rule, event, filter)) filteredChanged = true
+        continue
       }
+      matched.push({ rule, result, index })
     }
-    const activeBatch = activeBatches.get(key)
-    if (!matchedRule || !matchInfo) {
+
+    const selection = selectMatchedRule(matched)
+    const winnerRule = selection.winner?.rule
+    const winnerResult = selection.winner?.result ?? null
+    if (selection.exclusive && selection.winner && selection.skipped.length) {
+      for (const item of selection.skipped) {
+        pushDiagnostic(event, REJECTION_REASON_LABELS.exclusive, {
+          ruleName: item.rule.name,
+          suggestedRuleId: item.rule.id,
+          exclusiveSkip: true
+        })
+      }
+      filteredChanged = true
+    }
+    if (filteredChanged) post()
+
+    let activeBatch = activeBatches.get(key)
+    if (!winnerRule || !winnerResult) {
       if (activeBatch) {
-        if (addToBatch(activeBatch, buffered)) bufferRecentMessage(key, buffered)
+        if (!filters.get(activeBatch.rule.id)?.filtered) {
+          if (addToBatch(activeBatch, buffered)) bufferRecentMessage(key, buffered)
+        } else if (!filterAll) {
+          bufferRecentMessage(key, buffered)
+        }
         return
       }
+      if (filterAll) return
       bufferRecentMessage(key, buffered)
       pushDiagnosis(event, diagnoseUnmatched(event))
       return
     }
     if (activeBatch) {
-      if (addToBatch(activeBatch, buffered)) bufferRecentMessage(key, buffered)
-      return
+      if (activeBatch.rule.id === winnerRule.id) {
+        if (addToBatch(activeBatch, buffered)) bufferRecentMessage(key, buffered)
+        return
+      }
+      const activeRuleFiltered = Boolean(filters.get(activeBatch.rule.id)?.filtered)
+      if (!selection.exclusive && !activeRuleFiltered) {
+        if (addToBatch(activeBatch, buffered)) bufferRecentMessage(key, buffered)
+        return
+      }
+      await flushBatch(key)
+      activeBatch = activeBatches.get(key)
+      if (activeBatch) {
+        if (activeBatch.rule.id === winnerRule.id) {
+          if (addToBatch(activeBatch, buffered)) bufferRecentMessage(key, buffered)
+        }
+        return
+      }
     }
-    const lookback = collectLookbackMessages(recentMessages.get(key) ?? [], buffered)
+    const lookback = collectLookbackMessages(
+      (recentMessages.get(key) ?? []).filter(item => {
+        if (evaluateRuleFilter(winnerRule, item.content).filtered) return false
+        const id = jobKey(config.profile, item.event)
+        return !seen.includes(id) && !jobs.some(job => job.id === id)
+      }),
+      buffered
+    )
     bufferRecentMessage(key, buffered)
-    const lookbackSubstantive = lookback.some(item => isSubstantiveMessage(item, matchedRule))
-    const bare = Boolean(matchInfo.bare) && !lookbackSubstantive
+    const lookbackSubstantive = lookback.some(item => isSubstantiveMessage(item, winnerRule))
+    const bare = Boolean(winnerResult.bare) && !lookbackSubstantive
     const hasSubstantive = !bare || lookbackSubstantive
     const batch: MessageBatch = {
       key,
-      rule: matchedRule,
-      matchInfo,
+      rule: winnerRule,
+      matchInfo: winnerResult,
       messages: [buffered],
       lookback,
       createdAt: Date.now(),
@@ -2360,6 +2478,10 @@ export default async function activate(orca: OrcaWorkerApi) {
       prefix: rule.prefix,
       allowedSenders: rule.allowedSenders,
       expiresAt: rule.expiresAt || '',
+      priority: rule.priority ?? 0,
+      exclusive: rule.exclusive === true,
+      blockDeployBroadcast: rule.blockDeployBroadcast !== false,
+      excludePatterns: [...(rule.excludePatterns || [])],
       listenerStatus: listeners[rule.id] || 'stopped'
     }))
   }))
@@ -2442,6 +2564,23 @@ export default async function activate(orca: OrcaWorkerApi) {
       post()
     }
     return { ok: true, removed: true, remainingCount: nextConfig.rules.length, running, listeners: { ...listeners } }
+  })
+
+  orca.panels.handle('bridge.listFiltered', input => {
+    const limit = Number.isInteger(input?.limit) && input.limit > 0
+      ? Math.min(input.limit, MAX_FILTERED_RECORDS)
+      : MAX_FILTERED_RECORDS
+    return {
+      records: filteredRecords.slice(0, limit).map(entry => ({ ...entry })),
+      total: filteredRecords.length
+    }
+  })
+
+  orca.panels.handle('bridge.clearFiltered', async () => {
+    filteredRecords = []
+    try { await persistFiltered() } catch {}
+    post()
+    return snapshot()
   })
 
   const INSPECT_CACHE_TTL_MS = 5 * 60 * 1000

@@ -63,9 +63,20 @@ export function parseExcludeWords(value) {
 export const MAX_PREFIXES = 20
 export const MAX_EXCLUDE_WORDS = 20
 export const MAX_EXCLUDE_WORDS_CHARS = 512
+export const MAX_EXCLUDE_PATTERN_CHARS = 256
 export const MAX_TARGETS = 20
 export const MAX_REPLY_PROMPT_CHARS = 1000
+export const MAX_RULES = 200
 const AI_REPLY_PREFIX = '【AI助手回复，非本人】'
+
+export function summarizeRules(rules) {
+  const list = Array.isArray(rules) ? rules : []
+  let temporary = 0
+  for (const rule of list) {
+    if (typeof rule?.expiresAt === 'string' && rule.expiresAt.trim() !== '') temporary += 1
+  }
+  return { total: list.length, permanent: list.length - temporary, temporary, maxRules: MAX_RULES }
+}
 
 export function scopeCategory(kind) {
   if (kind === 'group' || kind === 'all-group') return 'group'
@@ -269,6 +280,38 @@ export function validateRuleDraft(rule) {
   const rawExpiresAt = String(rule.expiresAt ?? '').trim()
   if (rawExpiresAt && !isValidIsoTimestamp(rawExpiresAt)) {
     issues.push('到期时间需为合法的 ISO-8601 时间戳。')
+  }
+  if (rule.priority !== undefined && (typeof rule.priority !== 'number' || !Number.isFinite(rule.priority))) {
+    issues.push('优先级需为有限数值。')
+  }
+  if (rule.exclusive !== undefined && typeof rule.exclusive !== 'boolean') {
+    issues.push('exclusive 需为布尔值。')
+  }
+  if (rule.blockDeployBroadcast !== undefined && typeof rule.blockDeployBroadcast !== 'boolean') {
+    issues.push('部署播报拦截开关需为布尔值。')
+  }
+  if (rule.excludePatterns !== undefined) {
+    if (!Array.isArray(rule.excludePatterns)) {
+      issues.push('排除正则需为字符串数组。')
+    } else {
+      for (const item of rule.excludePatterns) {
+        if (typeof item !== 'string' || !item.trim()) {
+          issues.push('排除正则不能为空。')
+          continue
+        }
+        const pattern = item.trim()
+        if (pattern.length > MAX_EXCLUDE_PATTERN_CHARS) {
+          issues.push(`排除正则过长（最多 ${MAX_EXCLUDE_PATTERN_CHARS} 字）。`)
+          continue
+        }
+        if (/[\0\r\n]/.test(pattern)) {
+          issues.push('排除正则不能包含换行或控制字符。')
+          continue
+        }
+        const regexError = validateTriggerRegex(pattern)
+        if (regexError) issues.push(`排除正则无效：${regexError}`)
+      }
+    }
   }
   return issues
 }

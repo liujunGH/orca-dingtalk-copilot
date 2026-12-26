@@ -6,6 +6,7 @@ export type Rule = {
   targets: string[]; bot: string; prefix: string; excludeWords?: string; allowedSenders: string
   mode: 'review' | 'auto' | 'exec'; sessionMode: SessionMode; matchMode: MatchMode; replyPrompt: string
   targetChatId?: string; expiresAt?: string
+  priority?: number; exclusive?: boolean; blockDeployBroadcast?: boolean; excludePatterns?: string[]
 }
 export type RuleListItem = Rule & { listenerStatus: string }
 export type ListRulesResult = { running: boolean; profile: string; rules: RuleListItem[] }
@@ -67,7 +68,12 @@ export type ProfileOption = {
 export type DiagnosticEntry = {
   id?: string; at: string; conversation: string; sender?: string; senderName?: string
   conversationName?: string; ruleName?: string; suggestedRuleId?: string; triggerable?: boolean
+  exclusiveSkip?: boolean
   reason: string; preview?: string; messageId?: string
+}
+export type FilteredEntry = {
+  messageId: string; ruleId: string; conversation: string; senderName: string
+  reason: string; preview: string; filteredAt: string
 }
 export type InspectResult = {
   profiles: ProfileOption[]
@@ -82,6 +88,7 @@ export type Snapshot = {
   running: boolean; listeners: Record<string, string>; notice: string
   autoUsageToday?: number
   diagnostics?: DiagnosticEntry[]
+  filtered?: FilteredEntry[]
 }
 declare module 'orca' {
   interface PluginRequests {
@@ -136,6 +143,8 @@ declare module 'orca' {
     'bridge.listRules': { output: ListRulesResult }
     'bridge.upsertRule': { input: UpsertRuleInput; output: UpsertRuleResult }
     'bridge.removeRule': { input: RemoveRuleInput; output: RemoveRuleResult }
+    'bridge.listFiltered': { input?: { limit?: number }; output: { records: FilteredEntry[]; total: number } }
+    'bridge.clearFiltered': { output: Snapshot }
   }
   interface PluginPanelEvents { 'bridge.changed': Snapshot; 'bridge.navigate': { tab: string } }
 }

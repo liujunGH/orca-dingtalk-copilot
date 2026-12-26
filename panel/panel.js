@@ -5,7 +5,8 @@ import {
   duplicateRule, validateTriggerRegex, validateRuleDraft,
   profileWarning, readableName, formatShortTime, formatJobMeta, canResetJobSession,
   scopeCategory, switchScopeCategory, switchScopeTargetMode,
-  diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId
+  diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId,
+  summarizeRules, MAX_RULES
 } from './model.mjs'
 
 const api = window.orca.plugin
@@ -49,6 +50,7 @@ let history = [], historyMore = true, historyLoading = false, historyTotal = nul
 let stageTimer, timeoutText = null, settingTexts = {}, saveNotice = ''
 let lastDeleted = null, confirmIgnoreAll = false, editorStateUpdater = null
 let openDiagnostics = false
+let openFiltered = false
 let diagnosticTrigger = null, triggerNotice = null
 const profileDrafts = new Map(), answers = new Map(), fixAnswers = new Map(), manualReplies = new Map(), correctionAnswers = new Map()
 const manualComposeJobs = new Set(), correctionComposeJobs = new Set()
@@ -251,6 +253,7 @@ async function save() {
     if (issue) problems.push(issue)
     else if (settingTexts[key] !== undefined) draft[key] = Number(settingTexts[key])
   }
+  if (draft.rules.length > MAX_RULES) problems.push(`最多 ${MAX_RULES} 条规则`)
   if (!problems.length) {
     for (const rule of draft.rules) {
       for (const issue of validateRuleDraft(rule)) problems.push(`${rule.name || '未命名规则'}：${issue}`)
@@ -359,7 +362,8 @@ function addRule() {
   const rule = {
     id: `rule_${crypto.randomUUID()}`, name: '新规则', enabled: false, kind: 'group', targets: [],
     bot: options.bots[0] || '', prefix: 'bug, 看下, 报错', excludeWords: '', allowedSenders: '', mode: 'review',
-    sessionMode: 'continuous', matchMode: 'contains', replyPrompt: '', targetChatId: '', expiresAt: ''
+    sessionMode: 'continuous', matchMode: 'contains', replyPrompt: '', targetChatId: '', expiresAt: '',
+    priority: 0, exclusive: false, blockDeployBroadcast: true, excludePatterns: []
   }
   change({ rules: [...draft.rules, rule] }); chooseRule(rule.id, true)
 }
@@ -391,7 +395,7 @@ function undoDelete() {
 function copyRule(id) {
   const index = draft.rules.findIndex(rule => rule.id === id)
   if (index < 0) return
-  if (draft.rules.length >= 20) { error('最多 20 条规则'); return }
+  if (draft.rules.length >= MAX_RULES) { error(`最多 ${MAX_RULES} 条规则`); return }
   const copy = duplicateRule(draft.rules[index], `rule_${crypto.randomUUID()}`)
   const rules = [...draft.rules]
   rules.splice(index + 1, 0, copy)
@@ -409,6 +413,48 @@ function localTest(id) {
   })
 }
 
+function ruleCountText(rules) {
+  const counts = summarizeRules(rules)
+  return `常驻 ${counts.permanent} / 临时 ${counts.temporary}（共 ${counts.total} / ${MAX_RULES}）`
+}
+
+function updateRuleCount() {
+  const node = $('#rule-count')
+  if (node) node.textContent = ruleCountText(draft?.rules || state?.config?.rules || [])
+}
+
+function filteredRecords() {
+  return Array.isArray(state?.filtered) ? state.filtered : []
+}
+
+function renderFilteredSection() {
+  const wrap = $('#filtered-wrap')
+  if (!wrap) return
+  const records = filteredRecords()
+  const body = records.length
+    ? el('div', { class: 'diag-list' }, ...records.map(entry => {
+      const rule = (draft?.rules || state?.config?.rules || []).find(item => item.id === entry.ruleId)
+      const conversation = draft?.labels?.[entry.conversation] || entry.conversation || '未知会话'
+      return el('div', { class: 'diag-item' },
+        el('div', { class: 'diag-head' },
+          text(new Date(entry.filteredAt).toLocaleString(), 'small muted'),
+          text(entry.reason || '本地拦截', 'badge status-warn')),
+        el('div', { class: 'small' }, `${rule?.name || entry.ruleId} · ${conversation} · ${entry.senderName || '未知发送人'}`),
+        entry.preview ? el('div', { class: 'small muted diag-preview' }, entry.preview) : null)
+    }))
+    : el('p', { class: 'small muted' }, '暂无本地拦截记录。')
+  const details = disclosure(`已本地拦截（最近 ${records.length} 条）`,
+    body,
+    row(button('清空拦截记录', () => action(async () => {
+      acceptSnapshot(await api.request('bridge.clearFiltered'))
+      announce('已清空本地拦截记录')
+      renderRules()
+    }), { disabled: !records.length || busy, class: 'btn-sm' })))
+  details.open = openFiltered
+  details.addEventListener('toggle', () => { openFiltered = details.open })
+  wrap.replaceChildren(details)
+}
+
 function renderRules() {
   if (ruleDetail && draft.rules.some(rule => rule.id === selected)) {
     $('#rules').replaceChildren(el('div', { class: 'section-head' }, button('返回规则列表', () => { ruleDetail = false; renderRules(); $('#rule-list').scrollTop = ruleListScroll; window.scrollTo(0, rulePageScroll) }, { class: 'btn-sm' }), el('h2', {}, '规则详情')), el('div', { id: 'rule-editor' }))
@@ -418,8 +464,9 @@ function renderRules() {
   const list = el('ol', { class: 'rule-list', id: 'rule-list', 'aria-label': '规则列表' })
   list.addEventListener('scroll', repositionRuleMenu, { passive: true })
   const nodes = [
-    el('div', { class: 'section-head' }, el('h2', {}, '监听规则'), button('添加规则', addRule, { disabled: draft.rules.length >= 20 || busy, class: 'btn-sm' })),
-    el('p', { class: 'muted small section-sub' }, '从上到下依次匹配，命中第一条规则后立即停止；按住左侧六点手柄拖拽调整顺序，保存后生效。')
+    el('div', { class: 'section-head' }, el('h2', {}, '监听规则'), button('添加规则', addRule, { disabled: draft.rules.length >= MAX_RULES || busy, class: 'btn-sm' })),
+    el('p', { class: 'muted small section-sub' }, '默认从上到下命中第一条；命中含 exclusive 规则时按优先级优先投递。拖拽调整顺序，保存后生效。'),
+    el('p', { id: 'rule-count', class: 'muted small section-sub' }, ruleCountText(draft.rules))
   ]
   if (lastDeleted) {
     nodes.push(el('div', { class: 'undo-bar', role: 'status' },
@@ -427,9 +474,9 @@ function renderRules() {
       button('撤销删除', undoDelete, { class: 'btn-sm' })))
   }
   if (options.issues?.length) nodes.push(el('p', { class: 'notice' }, options.issues.join('；')))
-  nodes.push(list)
+  nodes.push(list, el('div', { id: 'filtered-wrap' }))
   $('#rules').replaceChildren(...nodes)
-  renderRows(); renderEditor()
+  renderRows(); renderEditor(); renderFilteredSection()
 }
 
 function openRuleMenu() {
@@ -1027,6 +1074,17 @@ function renderEditor() {
     form.append(el('p', { class: 'notice' }, `保存并启动后，Bot 答案将直接以你的身份发送${tagNote}。冷却时间与每日上限可在“设置 → 自动回复保护”中配置：冷却按“规则 + 钉钉会话”计时，每日上限按账号当天所有自动规则合计；触发保护时消息会转为待审核，不会自动发送。`))
   }
   if (rule.mode === 'exec') form.append(el('p', { class: 'notice' }, '保存并启动后，Bot 会直接执行任务；插件不会向钉钉发送任何回复，也不贴「收到」表情。任务完成后在消息列表标为“已执行”，可查看 Bot 输出但不会发送；Bot 的本机工具权限仍由 Orca 中该 Bot 的配置决定。'))
+  const priorityField = input('优先级（数值，默认 0；exclusive 规则间越大越优先）', String(rule.priority ?? 0), value => {
+    const trimmed = value.trim()
+    if (!trimmed) { patch({ priority: trimmed }); return }
+    const parsed = Number(trimmed)
+    patch({ priority: Number.isFinite(parsed) ? parsed : trimmed })
+  }, { inputMode: 'decimal', maxLength: 16 })
+  const exclusiveField = checkbox('独占投递（exclusive）：多条命中时仅按优先级投递一条', Boolean(rule.exclusive), checked => patch({ exclusive: checked }))
+  const blockDeployField = checkbox('拦截部署播报卡片（默认开启）', rule.blockDeployBroadcast !== false, checked => patch({ blockDeployBroadcast: checked }))
+  const excludePatternsField = textarea('排除正则（可选，每行一条）', (rule.excludePatterns || []).join('\n'), value => {
+    patch({ excludePatterns: value.split(/\r?\n/).map(item => item.trim()).filter(Boolean) })
+  }, { rows: 2, placeholder: '例如：^\\[巡检\\]|例行播报' })
   const targetChatIdField = input('目标会话 ID（可选，仅执行（exec）模式可用）', rule.targetChatId || '', value => patch({ targetChatId: value }), {
     maxLength: 128,
     placeholder: 'chat-xxx（可带 chat: 或 orca_session_id: 前缀）',
@@ -1047,6 +1105,13 @@ function renderEditor() {
     expiresAtField,
     el('p', { class: 'small muted' }, '到期后自动停用该规则（ISO-8601 时间戳，例如 2026-12-31T23:59:59+08:00）；留空表示不自动停用。'),
     promptField
+  ))
+  form.append(disclosure('高级：优先级与本地过滤',
+    priorityField,
+    exclusiveField,
+    blockDeployField,
+    excludePatternsField,
+    el('p', { class: 'small muted' }, 'exclusive 命中时按 priority 降序（同优先级按规则顺序）取第一条，其余命中规则跳过；部署播报拦截与排除正则在进入聚合前过滤。')
   ))
   if (['group', 'all-group', 'at-me'].includes(rule.kind) || legacyDirectAllow.length > 0) {
     const wlCount = ids(rule.allowedSenders).length
@@ -1926,6 +1991,7 @@ api.on('bridge.changed', snapshot => {
   }
   if (tab === 'rules' && !drag) {
     renderRows()
+    if (!ruleDetail) { updateRuleCount(); renderFilteredSection() }
     if (!previouslyDirty && !document.activeElement?.matches('input,textarea,select')) renderEditor()
     editorStateUpdater?.()
   }

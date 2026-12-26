@@ -20,7 +20,9 @@ import {
   NO_REPLY_MARKER, MAX_EXCLUDE_WORDS, MAX_EXCLUDE_WORDS_CHARS,
   AI_REPLY_PREFIX, MAX_AI_REPLY_PREFIX_CHARS, resolveAiReplyPrefix, formatAiReply, isAiReplyContent,
   parseExcludeWords, findExcludedWord, containsInternalMarker, containsNoReplyMarker,
-  parseNoReplyDirective, parseReplyEnvelope, parseFixReplyEnvelope, buildFixChatTitle
+  parseNoReplyDirective, parseReplyEnvelope, parseFixReplyEnvelope, buildFixChatTitle,
+  MAX_RULES, MAX_EXCLUDE_PATTERN_CHARS, isDeployBroadcast, evaluateRuleFilter,
+  isTemporaryRule, summarizeRules, selectMatchedRule
 } from '../src/core.mjs'
 
 const rule = {
@@ -1245,4 +1247,137 @@ test('aiReplyPrefix defaults, validates, formats replies and blocks loopbacks', 
 
   assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: 'x'.repeat(MAX_AI_REPLY_PREFIX_CHARS + 1), rules: [rule] }))
   assert.throws(() => validateConfig({ ...defaults, profile: 'corp:user', aiReplyPrefix: 'a\nb', rules: [rule] }))
+})
+
+test('MAX_RULES allows 200 rules and normalizes priority/exclusive/filter fields', () => {
+  assert.equal(MAX_RULES, 200)
+  const base = { ...rule, kind: 'all-group', targets: [] }
+  const many = Array.from({ length: MAX_RULES }, (_, i) => ({
+    ...base, id: `r${i}`, name: `规则${i}`,
+    ...(i % 5 === 0 ? { expiresAt: '2099-01-01T00:00:00Z' } : {})
+  }))
+  const validated = validateConfig({ ...defaults, profile: 'corp:user', rules: many })
+  assert.equal(validated.rules.length, 200)
+  assert.equal(validated.rules[0].priority, 0)
+  assert.equal(validated.rules[0].exclusive, false)
+  assert.equal(validated.rules[0].blockDeployBroadcast, true)
+  assert.deepEqual(validated.rules[0].excludePatterns, [])
+  assert.equal(validated.rules[0].expiresAt, '2099-01-01T00:00:00Z')
+  assert.equal(validated.rules[1].expiresAt, '')
+  assert.throws(() => validateConfig({
+    ...defaults, profile: 'corp:user',
+    rules: [...many, { ...base, id: 'extra', name: '超出' }]
+  }), /最多 200 条规则/)
+
+  const custom = validateConfig({
+    ...defaults, profile: 'corp:user',
+    rules: [{
+      ...base, id: 'custom',
+      priority: -2.5, exclusive: true, blockDeployBroadcast: false,
+      excludePatterns: ['  ^巡检  ', '/foo/i']
+    }]
+  }).rules[0]
+  assert.equal(custom.priority, -2.5)
+  assert.equal(custom.exclusive, true)
+  assert.equal(custom.blockDeployBroadcast, false)
+  assert.deepEqual(custom.excludePatterns, ['^巡检', '/foo/i'])
+
+  for (const priority of ['1', true, null, Infinity, NaN]) {
+    assert.throws(() => validateConfig({
+      ...defaults, profile: 'corp:user', rules: [{ ...base, id: 'bad', priority }]
+    }), /优先级需为有限数值/)
+  }
+  assert.throws(() => validateConfig({
+    ...defaults, profile: 'corp:user', rules: [{ ...base, id: 'bad', exclusive: 'true' }]
+  }), /exclusive 需为布尔值/)
+  assert.throws(() => validateConfig({
+    ...defaults, profile: 'corp:user', rules: [{ ...base, id: 'bad', blockDeployBroadcast: 1 }]
+  }), /部署播报拦截开关需为布尔值/)
+  assert.throws(() => validateConfig({
+    ...defaults, profile: 'corp:user', rules: [{ ...base, id: 'bad', excludePatterns: '^x' }]
+  }), /排除正则需为字符串数组/)
+  for (const pattern of ['', '   ', '[', '(a+)+', '.*', 'a\nb', 'x'.repeat(MAX_EXCLUDE_PATTERN_CHARS + 1)]) {
+    assert.throws(() => validateConfig({
+      ...defaults, profile: 'corp:user', rules: [{ ...base, id: 'bad', excludePatterns: [pattern] }]
+    }), /排除正则/)
+  }
+
+  const migrated = migrateLegacyConfig({ rules: [{ ...rule, id: 'old', priority: undefined, exclusive: undefined, blockDeployBroadcast: undefined, excludePatterns: undefined }] })
+  assert.equal(migrated.rules[0].priority, 0)
+  assert.equal(migrated.rules[0].exclusive, false)
+  assert.equal(migrated.rules[0].blockDeployBroadcast, true)
+  assert.deepEqual(migrated.rules[0].excludePatterns, [])
+  const explicit = validateConfig({
+    ...defaults, profile: 'corp:user',
+    rules: [{ ...rule, blockDeployBroadcast: false }]
+  }).rules[0]
+  assert.equal(explicit.blockDeployBroadcast, false)
+})
+
+test('rule permanent/temporary summary uses expiresAt presence', () => {
+  const rules = [
+    { id: 'a', expiresAt: '' },
+    { id: 'b', expiresAt: '   ' },
+    { id: 'c', expiresAt: '2027-01-02T22:38:29+08:00' },
+    { id: 'd' }
+  ]
+  assert.deepEqual(summarizeRules(rules), { total: 4, permanent: 3, temporary: 1, maxRules: 200 })
+  assert.equal(isTemporaryRule(rules[0]), false)
+  assert.equal(isTemporaryRule(rules[2]), true)
+})
+
+test('selectMatchedRule keeps first-match behavior without exclusive and applies priority with exclusive', () => {
+  const mk = (id, priority, exclusive) => ({ rule: { id, priority, exclusive } })
+  assert.deepEqual(selectMatchedRule([]), { winner: null, skipped: [], exclusive: false })
+  const plain = [mk('a', 0, false), mk('b', 99, false)]
+  const kept = selectMatchedRule(plain)
+  assert.equal(kept.winner.rule.id, 'a')
+  assert.equal(kept.exclusive, false)
+  assert.deepEqual(kept.skipped, [])
+
+  const mixed = [mk('plain', 100, false), mk('low', 1, true), mk('high', 10, true), mk('tie', 10, true)]
+  const chosen = selectMatchedRule(mixed)
+  assert.equal(chosen.exclusive, true)
+  assert.equal(chosen.winner.rule.id, 'high')
+  assert.deepEqual(chosen.skipped.map(item => item.rule.id), ['plain', 'low', 'tie'])
+
+  const onlyExclusive = [mk('first', 0, true), mk('second', 0, true)]
+  assert.equal(selectMatchedRule(onlyExclusive).winner.rule.id, 'first')
+  const negative = [mk('a', -1, true), mk('b', -5, true)]
+  assert.equal(selectMatchedRule(negative).winner.rule.id, 'a')
+  assert.equal(REJECTION_REASON_LABELS.exclusive, '被独占（exclusive）规则短路跳过')
+})
+
+test('deploy broadcast detection matches card titles without touching normal discussion', () => {
+  for (const card of [
+    '消息id：**4844f38e-696c-4c0b-98c3-5ae97696c0b3**  \n**【aps-new-vue】TEST 部署完成**  ',
+    '消息id：abc  \n**【aps-new-vue】UAT 部署完成**',
+    '消息id：**afb9c7ee-504c-40ff-a0ca-42af274c4c6e**  \n**【合并部署｜TEST】完成安全修复并统一 Vue 版本**  ',
+    '【合并部署｜UAT】拆分导入记录与操作记录弹窗',
+    '【aps-new-vue 部署完成】',
+    '【例行 部署完成】'
+  ]) {
+    assert.equal(isDeployBroadcast(card), true, card)
+  }
+  for (const normal of [
+    '刚才部署完成不了',
+    '部署完成后我们发现个问题',
+    '【联调回复｜TEST｜已适配】部署完成后我们发现个问题',
+    '【联调回复｜TEST｜已适配待验收】审批指标禁空与品类写入提示',
+    '我们讨论一下部署完成后的回归测试',
+    ''
+  ]) {
+    assert.equal(isDeployBroadcast(normal), false, normal)
+  }
+})
+
+test('evaluateRuleFilter applies deploy blocking and excludePatterns per rule', () => {
+  const card = '消息id：abc\n**【aps-new-vue】TEST 部署完成**'
+  assert.equal(evaluateRuleFilter(rule, card).filtered, true)
+  assert.equal(evaluateRuleFilter({ ...rule, blockDeployBroadcast: false }, card).filtered, false)
+  assert.equal(evaluateRuleFilter({ ...rule, excludePatterns: ['^巡检\\s*播报'] }, '巡检 播报 内容').reason, 'exclude-pattern')
+  assert.equal(evaluateRuleFilter({ ...rule, excludePatterns: ['^巡检\\s*播报'] }, '巡检 播报 内容').pattern, '^巡检\\s*播报')
+  assert.equal(evaluateRuleFilter({ ...rule, excludePatterns: ['^巡检'] }, '普通内容').filtered, false)
+  assert.equal(evaluateRuleFilter({ ...rule, excludePatterns: ['/^foo/i'] }, 'FOO 内容').filtered, true)
+  assert.equal(evaluateRuleFilter(rule, '刚才部署完成不了').filtered, false)
 })

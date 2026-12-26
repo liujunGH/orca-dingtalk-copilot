@@ -4,7 +4,7 @@
 
 - `orca-plugin.json` `id`：`dingtalk-copilot-direct`
 - 本机 dev 加载后的插件键：`local.dingtalk-copilot-direct`
-- 版本：`0.2.0-custom.1`
+- 版本：`0.2.0-custom.2`
 - 仓库：<https://github.com/liujunGH/orca-dingtalk-copilot>
 
 基线为上游 v0.1.8（commit `bc499f7e8a39a6b561372595c0b6a67b9bf38d0e`），并保留原 PR 分支 `feat/direct-chat-and-atomic-rules` 上的全部定制能力。上游 PR #2 原样保留，不催促、不强推、不更新。
@@ -102,3 +102,10 @@ orca plugin dev request local.dingtalk-copilot-direct bridge.removeRule --data '
 - `bridge.upsertRule`：入参 `{ rule, labels?, autoStart? }`，返回 `{ ok, action, rule, running, listeners, notice }`。
 - `bridge.removeRule`：入参 `{ id }`，返回 `{ ok, removed, remainingCount, running, listeners }`。
 - 面板 `panel/model.mjs` 与 `panel/panel.js` 完整保留并透传 `targetChatId`、`expiresAt` 与上游 `excludeWords`；规则编辑器可查看及编辑对应字段。
+
+## 7. v0.2.0-custom.2 增补
+
+- **规则上限与计数**：`MAX_RULES` 由 20 放宽到 200；按是否有 `expiresAt` 区分常驻/临时（空 `expiresAt` 为常驻，非空为临时），面板规则区显示「常驻 x / 临时 y（共 z / 200）」，`watch.py list` 顶层新增 `summary: {total, permanent, temporary, maxRules}` 且保留原有字段。
+- **priority + exclusive 防重叠**：规则新增 `priority`（有限数值，默认 0）与 `exclusive`（布尔，默认 false）。消息命中的所有规则中无 exclusive 时保持原有首条命中行为；存在 exclusive 时在命中的 exclusive 规则中按 priority 降序（同优先级按规则顺序）取第一条作为唯一投递规则，其余命中规则跳过并向诊断日志写入轻量记录；被跳过的消息不会进入其他规则的聚合批次，lookback 同时按规则过滤与全局 `seen` 去重排除已投递消息。
+- **引用原文进入提示词**：交给 Bot 的 prompt 在「用户问题」前加入 `对方引用的原文（本条消息是对它的回复）：` 及 `job.quotedText`（有 `quotedSender` 时一并附上原消息发送人）。
+- **入聚合前过滤部署播报与自定义排除正则**：新增 `blockDeployBroadcast`（布尔，默认 true，存量配置缺省规范化后默认开启）与 `excludePatterns`（字符串数组，默认 []，每条保存时复用触发正则安全校验，非法正则拒绝且不写入）。过滤发生在原始入站消息进入聚合批次与 lookback 缓冲之前；内置模板只匹配部署完成/合并部署卡片标题与带 `消息id：` 头的部署完成卡片，不误伤普通「部署完成」讨论。最近 50 条拦截记录保存在独立存储键 `filtered.v1`（字段：messageId、ruleId、conversation、senderName、reason、preview、filteredAt），提供 `bridge.listFiltered` / `bridge.clearFiltered`，面板规则页提供「已本地拦截」折叠展示/清空，`watch.py filtered` 只读查询。

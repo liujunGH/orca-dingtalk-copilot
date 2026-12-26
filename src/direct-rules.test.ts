@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import * as main from './worker'
+import { AGGREGATION } from './core.mjs'
 
 async function waitUntil(check: () => Promise<boolean>, attempts = 600, pause = 25) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -242,7 +243,9 @@ test('atomic rule handlers list, upsert partially, merge labels and remove liste
     assert.deepEqual(listed.rules, [{
       id: 'r1', name: '已有规则', enabled: true, kind: 'group', targets: ['cid'], bot: 'BotA',
       targetChatId: '', mode: 'review', sessionMode: 'continuous', matchMode: 'prefix',
-      prefix: '#ai ', allowedSenders: '', expiresAt: '2099-01-01T00:00:00Z', listenerStatus: 'stopped'
+      prefix: '#ai ', allowedSenders: '', expiresAt: '2099-01-01T00:00:00Z',
+      priority: 0, exclusive: false, blockDeployBroadcast: true, excludePatterns: [],
+      listenerStatus: 'stopped'
     }])
 
     let labelError = ''
@@ -468,6 +471,368 @@ test('deactivate clears the expiry timer so expired rules stay untouched', async
     assert.equal(stored.rules[0].enabled, true)
     assert.equal(stored.rules[0].expiresAt, expiresAt)
   } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+async function withFastAggregation<T>(run: () => Promise<T>, overrides: Record<string, number> = {}): Promise<T> {
+  const agg = AGGREGATION as any
+  const saved = { ...agg }
+  Object.assign(agg, { debounceMs: 80, maxWaitMs: 1200, bareTriggerWaitMs: 1200, ...overrides })
+  try {
+    return await run()
+  } finally {
+    Object.assign(agg, saved)
+  }
+}
+
+function execRule(id: string, prefix: string, extra: Record<string, unknown> = {}) {
+  return {
+    id, name: `规则-${id}`, enabled: true, kind: 'all-group', targets: [], bot: 'BotDirect',
+    prefix, matchMode: 'contains', allowedSenders: '', mode: 'exec', sessionMode: 'single', replyPrompt: '',
+    targetChatId: 'target-chat-1', ...extra
+  }
+}
+
+test('exclusive priority picks one winner, logs skipped rules, and keeps lookback from leaking shared messages', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const host = mockHost({
+    storage: {
+      config: baseConfig(binary, [
+        execRule('r_plain', '报错', { priority: 100, exclusive: false }),
+        execRule('r_low', '报错', { priority: 1, exclusive: true }),
+        execRule('r_high', '报错', { priority: 10, exclusive: true }),
+        execRule('r_later', '排障', { priority: 0, exclusive: false })
+      ])
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_high === 'ready'
+      }, 800, 25)
+
+      await emitEvent(binary, { message_id: 'ex-1', conversation_id: 'cid-ex', sender: 'Alice', content: '报错 需要处理 M1' })
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.some((job: any) => job.message === 'ex-1' && job.status === 'executed')
+      }, 800, 25)
+      const winnerJob = state.jobs.find((job: any) => job.message === 'ex-1')
+      assert.equal(winnerJob.ruleId, 'r_high')
+      assert.match(winnerJob.question, /报错 需要处理 M1/)
+      assert.equal(state.jobs.length, 1)
+      const skippedDiags = (state.diagnostics || []).filter((entry: any) => entry.messageId === 'ex-1' && entry.exclusiveSkip === true)
+      assert.deepEqual(skippedDiags.map((entry: any) => entry.suggestedRuleId).sort(), ['r_low', 'r_plain'])
+      assert.ok(skippedDiags.every((entry: any) => entry.reason.includes('独占')))
+
+      await emitEvent(binary, { message_id: 'ex-2', conversation_id: 'cid-ex', sender: 'Alice', content: '排障 需要处理 N2' })
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.some((job: any) => job.message === 'ex-2' && job.status === 'executed')
+      }, 800, 25)
+      const laterJob = state.jobs.find((job: any) => job.message === 'ex-2')
+      assert.equal(laterJob.ruleId, 'r_later')
+      assert.deepEqual(laterJob.sourceMessageIds, ['ex-2'])
+      assert.match(laterJob.question, /排障 需要处理 N2/)
+      assert.ok(!laterJob.question.includes('M1') && !laterJob.question.includes('报错'), 'lookback must not re-deliver the exclusive winner message')
+      assert.equal(state.jobs.length, 2)
+      const sends = await fileLines(binary + '.send')
+      assert.equal(sends.length, 2)
+      assert.ok(sends.every((item: any) => String(item.text).includes('用户问题：')))
+      const stillThere = (state.diagnostics || []).filter((entry: any) => entry.messageId === 'ex-1' && entry.exclusiveSkip === true)
+      assert.equal(stillThere.length, 2, 'exclusive skip diagnostics survive winner delivery cleanup')
+    })
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('exclusive winner does not get folded into another rule active aggregation batch', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const host = mockHost({
+    storage: {
+      config: baseConfig(binary, [
+        execRule('r_slow', '排障', { exclusive: false, priority: 0 }),
+        execRule('r_exclusive', '报错', { exclusive: true, priority: 5 })
+      ])
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_slow === 'ready'
+      }, 800, 25)
+
+      await emitEvent(binary, { message_id: 'slow-1', conversation_id: 'cid-split', sender: 'Alice', content: '排障 前序消息' })
+      await delay(140)
+      await emitEvent(binary, { message_id: 'excl-1', conversation_id: 'cid-split', sender: 'Alice', content: '报错 独占消息' })
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.filter((job: any) => job.status === 'executed').length === 2
+      }, 1200, 25)
+      const slowJob = state.jobs.find((job: any) => job.ruleId === 'r_slow')
+      const exclusiveJob = state.jobs.find((job: any) => job.ruleId === 'r_exclusive')
+      assert.ok(slowJob && exclusiveJob)
+      assert.match(slowJob.question, /前序消息/)
+      assert.ok(!slowJob.question.includes('独占消息'), 'skipped rule batch must not accumulate the exclusive message')
+      assert.match(exclusiveJob.question, /独占消息/)
+      assert.ok(!exclusiveJob.question.includes('前序消息'), 'exclusive winner lookback must not re-use the already delivered prior message')
+      assert.equal(state.jobs.length, 2)
+    }, { debounceMs: 400, maxWaitMs: 2000 })
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('deploy broadcast and excludePatterns filter before aggregation, persist filtered records, and can be cleared', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const rule = execRule('r_filter', '报错, 部署, 巡检', {
+    excludePatterns: ['^巡检\\s*播报']
+  })
+  const host = mockHost({ storage: { config: baseConfig(binary, [rule], { labels: { 'cid-filter': '过滤测试群' } }) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_filter === 'ready'
+      }, 800, 25)
+
+      await emitEvent(binary, {
+        message_id: 'flt-deploy-1', conversation_id: 'cid-filter', sender: '调度机器人',
+        content: '消息id：**4844f38e-696c-4c0b-98c3-5ae97696c0b3**  \n**【aps-new-vue】TEST 部署完成**  '
+      })
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return (state.filtered || []).some((entry: any) => entry.messageId === 'flt-deploy-1')
+      }, 800, 25)
+      const deployEntry = state.filtered.find((entry: any) => entry.messageId === 'flt-deploy-1')
+      assert.equal(deployEntry.ruleId, 'r_filter')
+      assert.equal(deployEntry.conversation, 'cid-filter')
+      assert.equal(deployEntry.senderName, '调度机器人')
+      assert.match(deployEntry.reason, /部署播报/)
+      assert.ok(deployEntry.preview.length <= 120)
+      assert.match(deployEntry.preview, /部署完成/)
+      assert.ok(Number.isFinite(Date.parse(deployEntry.filteredAt)))
+      assert.equal(state.jobs.length, 0)
+      assert.equal(await fileText(binary + '.send'), '')
+
+      await emitEvent(binary, { message_id: 'normal-1', conversation_id: 'cid-filter', sender: '调度机器人', content: '报错 普通讨论需要处理' })
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.some((job: any) => job.message === 'normal-1' && job.status === 'executed')
+      }, 800, 25)
+      const normalJob = state.jobs.find((job: any) => job.message === 'normal-1')
+      assert.ok(!normalJob.question.includes('部署完成') && !normalJob.question.includes('消息id'), 'filtered deploy broadcast must not enter lookback context')
+      assert.deepEqual(normalJob.sourceMessageIds, ['normal-1'])
+      assert.equal(state.jobs.length, 1)
+
+      await emitEvent(binary, { message_id: 'flt-pattern-1', conversation_id: 'cid-filter', sender: '巡检员', content: '巡检 播报 例行内容' })
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return (state.filtered || []).some((entry: any) => entry.messageId === 'flt-pattern-1')
+      }, 800, 25)
+      const patternEntry = state.filtered.find((entry: any) => entry.messageId === 'flt-pattern-1')
+      assert.match(patternEntry.reason, /排除正则/)
+      assert.match(patternEntry.reason, /\^巡检/)
+      assert.equal(state.jobs.length, 1)
+
+      const listed: any = await worker.request('bridge.listFiltered')
+      assert.equal(listed.total, 2)
+      assert.deepEqual(listed.records.map((entry: any) => entry.messageId), ['flt-pattern-1', 'flt-deploy-1'])
+      const stored = (host.data().storage as any)['filtered.v1']
+      assert.equal(stored.length, 2)
+
+      const cleared: any = await worker.request('bridge.clearFiltered')
+      assert.deepEqual(cleared.filtered, [])
+      const afterClear: any = await worker.request('bridge.listFiltered')
+      assert.deepEqual(afterClear, { records: [], total: 0 })
+      assert.deepEqual((host.data().storage as any)['filtered.v1'], [])
+
+      await emitEvent(binary, { message_id: 'flt-pattern-2', conversation_id: 'cid-filter', sender: '巡检员', content: '巡检 播报 再次内容' })
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return (state.filtered || []).some((entry: any) => entry.messageId === 'flt-pattern-2')
+      }, 800, 25)
+      assert.equal(state.filtered.length, 1)
+    })
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('blockDeployBroadcast false allows deploy cards and untriggered deploy cards do not pollute lookback', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const host = mockHost({
+    storage: {
+      config: baseConfig(binary, [
+        execRule('r_allow', '部署', { blockDeployBroadcast: false, kind: 'group', targets: ['cid-allow'] }),
+        execRule('r_normal', '报错', {})
+      ])
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_allow === 'ready'
+      }, 800, 25)
+
+      await emitEvent(binary, {
+        message_id: 'allow-deploy-1', conversation_id: 'cid-allow', sender: 'Alice',
+        content: '消息id：allow-1\n**【aps-new-vue】TEST 部署完成**'
+      })
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.some((job: any) => job.message === 'allow-deploy-1' && job.status === 'executed')
+      }, 800, 25)
+      assert.equal(state.filtered.length, 0)
+      const allowedJob = state.jobs.find((job: any) => job.message === 'allow-deploy-1')
+      assert.equal(allowedJob.ruleId, 'r_allow')
+      assert.match(allowedJob.question, /部署完成/)
+
+      await emitEvent(binary, {
+        message_id: 'untri-deploy-1', conversation_id: 'cid-lookback', sender: 'Bob',
+        content: '消息id：untri-1\n**【aps-new-vue】TEST 部署完成**'
+      })
+      await delay(120)
+      await emitEvent(binary, { message_id: 'normal-lookback-1', conversation_id: 'cid-lookback', sender: 'Bob', content: '报错 只看正常内容' })
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.some((job: any) => job.message === 'normal-lookback-1' && job.status === 'executed')
+      }, 800, 25)
+      const normalJob = state.jobs.find((job: any) => job.message === 'normal-lookback-1')
+      assert.ok(!normalJob.question.includes('部署完成') && !normalJob.question.includes('untri-1'), 'unmatched deploy card must not enter lookback')
+      assert.equal(state.filtered.length, 0)
+    })
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('direct prompt includes quotedText and optional quoted sender before user question', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const host = mockHost({ storage: { config: baseConfig(binary, [execRule('r_quote', '#ai')]) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_quote === 'ready'
+      }, 800, 25)
+      await emitEvent(binary, {
+        message_id: 'quote-1', conversation_id: 'cid-quote', sender: 'Alice',
+        content: '#ai 看下这条引用',
+        quotedMessage: { messageId: 'q-1', text: '被引用的原始消息原文 ABC-123', sender: '张三' }
+      })
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        return state.jobs.some((job: any) => job.message === 'quote-1' && job.status === 'executed')
+      }, 800, 25)
+      const job = state.jobs.find((item: any) => item.message === 'quote-1')
+      assert.equal(job.quotedText, '被引用的原始消息原文 ABC-123')
+      assert.equal(job.quotedSender, '张三')
+      const sends = await fileLines(binary + '.send')
+      const send = sends.find((item: any) => String(item.text).includes('看下这条引用'))
+      assert.ok(send)
+      const text = String(send.text)
+      assert.match(text, /对方引用的原文（本条消息是对它的回复）：（原消息发送人：张三）\n被引用的原始消息原文 ABC-123/)
+      assert.ok(text.indexOf('对方引用的原文') < text.indexOf('用户问题：'))
+    })
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('invalid priority, exclusive and excludePatterns are rejected without changing stored config', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const initial = execRule('r1', '报错', { priority: 2, exclusive: false, blockDeployBroadcast: true, excludePatterns: ['^巡检'] })
+  const host = mockHost({ storage: { config: baseConfig(binary, [initial]) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const savedBefore = JSON.stringify((host.data().storage as any).config)
+    const attempts: Array<[Record<string, unknown>, RegExp]> = [
+      [{ id: 'r1', priority: 'high' }, /优先级需为有限数值/],
+      [{ id: 'r1', exclusive: 'yes' }, /exclusive 需为布尔值/],
+      [{ id: 'r1', blockDeployBroadcast: 'no' }, /部署播报拦截开关需为布尔值/],
+      [{ id: 'r1', excludePatterns: ['['] }, /排除正则无效/],
+      [{ id: 'r1', excludePatterns: ['(a+)+'] }, /排除正则无效/],
+      [{ id: 'r1', excludePatterns: [''] }, /排除正则不能为空/]
+    ]
+    for (const [patch, expected] of attempts) {
+      let message = ''
+      try {
+        await worker.request('bridge.upsertRule', { rule: patch, autoStart: false })
+      } catch (failure) { message = String(failure) }
+      assert.match(message, expected)
+    }
+    let saveError = ''
+    try {
+      const state: any = await worker.request('bridge.state')
+      await worker.request('bridge.save', { ...state.config, rules: [{ ...state.config.rules[0], excludePatterns: ['['] }] })
+    } catch (failure) { saveError = String(failure) }
+    assert.match(saveError, /排除正则无效/)
+    assert.equal(JSON.stringify((host.data().storage as any).config), savedBefore)
+    const listed: any = await worker.request('bridge.listRules')
+    assert.equal(listed.rules[0].priority, 2)
+    assert.equal(listed.rules[0].exclusive, false)
+    assert.equal(listed.rules[0].blockDeployBroadcast, true)
+    assert.deepEqual(listed.rules[0].excludePatterns, ['^巡检'])
+  } finally {
+    await worker.deactivate()
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+test('filtered records roll at 50 newest-first', async () => {
+  const { directory, binary } = await createDirectFixture()
+  const host = mockHost({ storage: { config: baseConfig(binary, [execRule('r_roll', '巡检', { excludePatterns: ['^巡检'] })]) } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await withFastAggregation(async () => {
+      await worker.request('bridge.start')
+      await waitUntil(async () => {
+        const state: any = await worker.request('bridge.state')
+        return state.running && state.listeners.r_roll === 'ready'
+      }, 800, 25)
+      for (let i = 0; i < 55; i += 1) {
+        await emitEvent(binary, { message_id: `roll-${i}`, conversation_id: 'cid-roll', sender: 'Alice', content: `巡检 内容 ${i}` })
+      }
+      let state: any
+      await waitUntil(async () => {
+        state = await worker.request('bridge.state')
+        const records = state.filtered || []
+        return records.length === 50 && records.some((entry: any) => entry.messageId === 'roll-54')
+      }, 1200, 25)
+      assert.equal(state.filtered.length, 50)
+      assert.equal(state.filtered[0].messageId, 'roll-54')
+      assert.ok(!state.filtered.some((entry: any) => entry.messageId === 'roll-0'))
+      const stored = (host.data().storage as any)['filtered.v1']
+      assert.equal(stored.length, 50)
+      assert.equal(state.jobs.length, 0)
+    })
+  } finally {
+    await worker.deactivate()
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

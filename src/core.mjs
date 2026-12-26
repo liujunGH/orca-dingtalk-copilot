@@ -10,7 +10,7 @@ export const NO_REPLY_MARKER = '[[NO_REPLY]]'
 export const MAX_MESSAGE_CHARS = 16000
 export const MAX_REPLY_PROMPT_CHARS = 1000
 export const MAX_CONFIG_BYTES = 200000
-export const MAX_RULES = 20
+export const MAX_RULES = 200
 export const MAX_TARGET_CHAT_ID = 128
 export const MAX_TARGETS = 20
 export const MAX_ALLOWED_SENDERS = 100
@@ -20,6 +20,8 @@ export const MAX_DISCOVERY_OPTIONS = 500
 export const MAX_PREFIXES = 20
 export const MAX_EXCLUDE_WORDS = 20
 export const MAX_EXCLUDE_WORDS_CHARS = 512
+export const MAX_EXCLUDE_PATTERN_CHARS = 256
+export const MAX_FILTERED_RECORDS = 50
 export const MAX_DIAGNOSTICS = 50
 export const MAX_DIAGNOSTIC_CONTENT_CHARS = MAX_MESSAGE_CHARS
 export const MAX_DIAGNOSTIC_PAYLOAD_BYTES = 128 * 1024
@@ -28,6 +30,60 @@ export const RULE_KINDS = ['group', 'all-group', 'direct', 'sender', 'all-direct
 export const SESSION_MODES = ['continuous', 'topic', 'single']
 export const REPLY_MODES = ['review', 'auto', 'exec']
 export const MATCH_MODES = ['prefix', 'contains', 'regex']
+
+export const RULE_FILTER_REASON_LABELS = {
+  'deploy-broadcast': '部署播报',
+  'exclude-pattern': '排除正则'
+}
+
+const DEPLOY_TITLE_RE = /【[^】\r\n]{0,80}部署完成[^】\r\n]*】/
+const DEPLOY_MERGE_TITLE_RE = /【合并部署(?:[｜|:：\s][^】\r\n]*)?】/
+const DEPLOY_CARD_RE = /消息\s*id\s*[:：][\s\S]{0,200}?【[^】\r\n]{1,80}】[ \t]*(?:TEST|UAT|测试|预发|生产|开发)(?:[/／](?:TEST|UAT|测试|预发|生产|开发))*[ \t]*部署完成/i
+
+export function isDeployBroadcast(content) {
+  if (typeof content !== 'string' || !content.trim()) return false
+  return DEPLOY_TITLE_RE.test(content) || DEPLOY_MERGE_TITLE_RE.test(content) || DEPLOY_CARD_RE.test(content)
+}
+
+export function evaluateRuleFilter(rule, content) {
+  if (typeof content !== 'string' || !content.trim()) return { filtered: false, reason: '', pattern: '' }
+  if (rule?.blockDeployBroadcast !== false && isDeployBroadcast(content)) {
+    return { filtered: true, reason: 'deploy-broadcast', pattern: '' }
+  }
+  const patterns = Array.isArray(rule?.excludePatterns) ? rule.excludePatterns : []
+  for (const raw of patterns) {
+    if (typeof raw !== 'string' || !raw.trim()) continue
+    const { regex } = parseTriggerRegex(raw)
+    if (regex && regex.test(content)) return { filtered: true, reason: 'exclude-pattern', pattern: raw.trim() }
+  }
+  return { filtered: false, reason: '', pattern: '' }
+}
+
+export function isTemporaryRule(rule) {
+  return typeof rule?.expiresAt === 'string' && rule.expiresAt.trim() !== ''
+}
+
+export function summarizeRules(rules) {
+  const list = Array.isArray(rules) ? rules : []
+  let temporary = 0
+  for (const rule of list) if (isTemporaryRule(rule)) temporary += 1
+  return { total: list.length, permanent: list.length - temporary, temporary, maxRules: MAX_RULES }
+}
+
+export function selectMatchedRule(matches) {
+  const list = Array.isArray(matches) ? matches : []
+  if (!list.length) return { winner: null, skipped: [], exclusive: false }
+  const exclusive = list.map((item, order) => ({ item, order }))
+    .filter(entry => entry.item?.rule?.exclusive === true)
+  if (!exclusive.length) return { winner: list[0], skipped: [], exclusive: false }
+  exclusive.sort((a, b) => {
+    const left = typeof a.item.rule.priority === 'number' ? a.item.rule.priority : 0
+    const right = typeof b.item.rule.priority === 'number' ? b.item.rule.priority : 0
+    return (right - left) || (a.order - b.order)
+  })
+  const winner = exclusive[0].item
+  return { winner, skipped: list.filter(item => item !== winner), exclusive: true }
+}
 
 const REGEX_LITERAL_RE = /^\/([\s\S]+)\/([a-z]*)$/
 const ALLOWED_REGEX_FLAGS = /^[imsu]*$/
@@ -88,6 +144,7 @@ export const REJECTION_REASON_LABELS = {
   'ai-tag': 'AI 回复标记（防循环）',
   whitelist: '不在发送人白名单',
   excluded: '命中排除词',
+  exclusive: '被独占（exclusive）规则短路跳过',
   'no-reply': 'Bot 判定无需回复',
   prefix: '未匹配触发前缀/触发词',
   scope: '会话或发送人不在监听范围',
@@ -363,7 +420,11 @@ export function migrateLegacyConfig(input) {
         matchMode: rule.matchMode ?? 'prefix',
         replyPrompt: typeof rule.replyPrompt === 'string' ? rule.replyPrompt : '',
         targetChatId: rule.targetChatId ?? '',
-        expiresAt: rule.expiresAt ?? ''
+        expiresAt: rule.expiresAt ?? '',
+        ...(rule.priority === undefined || rule.priority === null ? { priority: 0 } : {}),
+        ...(rule.exclusive === undefined || rule.exclusive === null ? { exclusive: false } : {}),
+        ...(rule.blockDeployBroadcast === undefined || rule.blockDeployBroadcast === null ? { blockDeployBroadcast: true } : {}),
+        ...(rule.excludePatterns === undefined || rule.excludePatterns === null ? { excludePatterns: [] } : {})
       }
     })
     : []
@@ -451,6 +512,33 @@ function normalizedRule(rule) {
   }
   const sessionMode = rule.sessionMode ?? 'continuous'
   const matchMode = rule.matchMode ?? 'prefix'
+  const priority = rule.priority === undefined ? 0 : rule.priority
+  if (typeof priority !== 'number' || !Number.isFinite(priority)) {
+    throw new Error('优先级需为有限数值')
+  }
+  const exclusive = rule.exclusive === undefined ? false : rule.exclusive
+  if (typeof exclusive !== 'boolean') {
+    throw new Error('exclusive 需为布尔值')
+  }
+  const blockDeployBroadcast = rule.blockDeployBroadcast === undefined ? true : rule.blockDeployBroadcast
+  if (typeof blockDeployBroadcast !== 'boolean') {
+    throw new Error('部署播报拦截开关需为布尔值')
+  }
+  const rawExcludePatterns = rule.excludePatterns === undefined ? [] : rule.excludePatterns
+  if (!Array.isArray(rawExcludePatterns)) {
+    throw new Error('排除正则需为字符串数组')
+  }
+  const excludePatterns = rawExcludePatterns.map(item => {
+    if (typeof item !== 'string' || !item.trim()) throw new Error('排除正则不能为空')
+    const pattern = item.trim()
+    if (pattern.length > MAX_EXCLUDE_PATTERN_CHARS) {
+      throw new Error(`排除正则过长（最多 ${MAX_EXCLUDE_PATTERN_CHARS} 字）`)
+    }
+    if (/[\0\r\n]/.test(pattern)) throw new Error('排除正则不能包含换行或控制字符')
+    const { error } = parseTriggerRegex(pattern)
+    if (error) throw new Error(`排除正则无效：${error}`)
+    return pattern
+  })
   const excludeWords = rule.excludeWords ?? ''
   if (typeof excludeWords !== 'string' || excludeWords.length > MAX_EXCLUDE_WORDS_CHARS || /[\0\r\n]/.test(excludeWords)) {
     throw new Error(`排除词格式错误或过长（最多 ${MAX_EXCLUDE_WORDS_CHARS} 字）`)
@@ -510,7 +598,8 @@ function normalizedRule(rule) {
     id: rule.id, name: rule.name, enabled: rule.enabled, kind: rule.kind,
     targets, bot: rule.bot, prefix: rule.prefix, excludeWords,
     allowedSenders: allowedSenders.join(','), mode: rule.mode,
-    sessionMode, matchMode, replyPrompt, targetChatId, expiresAt
+    sessionMode, matchMode, replyPrompt, targetChatId, expiresAt,
+    priority, exclusive, blockDeployBroadcast, excludePatterns
   }
 }
 

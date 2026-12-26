@@ -257,6 +257,7 @@ function validStoredJob(job, expectedId) {
     optionalStringArray(job, 'issueKeys') &&
     (job.quotedMessageId === undefined || typeof job.quotedMessageId === 'string') &&
     (job.quotedText === undefined || typeof job.quotedText === 'string') &&
+    (job.quotedSender === undefined || typeof job.quotedSender === 'string') &&
     (job.replyMessageId === undefined || typeof job.replyMessageId === 'string') &&
     optionalStringArray(job, 'mediaFiles') &&
     optionalStringArray(job, 'mediaErrors') &&
@@ -318,6 +319,7 @@ function normalizeLegacyJob(job) {
     ...(isStringArray(job.issueKeys) ? { issueKeys: job.issueKeys.filter(value => typeof value === 'string') } : {}),
     ...(typeof job.quotedMessageId === 'string' && job.quotedMessageId ? { quotedMessageId: job.quotedMessageId } : {}),
     ...(typeof job.quotedText === 'string' && job.quotedText ? { quotedText: job.quotedText } : {}),
+    ...(typeof job.quotedSender === 'string' && job.quotedSender ? { quotedSender: job.quotedSender } : {}),
     ...(typeof job.replyMessageId === 'string' && job.replyMessageId ? { replyMessageId: job.replyMessageId } : {}),
     ...(isStringArray(job.mediaFiles) ? { mediaFiles: job.mediaFiles } : {}),
     ...(isStringArray(job.mediaErrors) ? { mediaErrors: job.mediaErrors } : {}),

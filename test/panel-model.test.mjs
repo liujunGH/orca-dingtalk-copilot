@@ -6,7 +6,8 @@ import {
   profileWarning, scopeCategory, switchScopeCategory, switchScopeTargetMode,
   formatJobMeta, canResetJobSession, diagnosticRuleLabel, diagnosticRuleActionHint, defaultDiagnosticRuleId,
   normalizeTargetChatId, isValidIsoTimestamp,
-  parseExcludeWords, normalizeExcludeWordsText, removeExcludeWord, MAX_EXCLUDE_WORDS, MAX_EXCLUDE_WORDS_CHARS
+  parseExcludeWords, normalizeExcludeWordsText, removeExcludeWord, MAX_EXCLUDE_WORDS, MAX_EXCLUDE_WORDS_CHARS,
+  summarizeRules, MAX_RULES, MAX_EXCLUDE_PATTERN_CHARS
 } from '../panel/model.mjs'
 
 const rules = ['a', 'b', 'c', 'd'].map(id => ({ id, name: id, enabled: true, targets: [id], allowedSenders: '' }))
@@ -384,4 +385,37 @@ test('excludeWords helpers preserve 顿号, dedupe and validate limits', () => {
   const copy = duplicateRule({ ...base, excludeWords: '已关闭, 已验证通过' }, 'r2')
   assert.equal(copy.excludeWords, '已关闭, 已验证通过')
   assert.equal(copy.enabled, false)
+})
+
+test('summarizeRules counts permanent and temporary rules with 200 cap', () => {
+  assert.equal(MAX_RULES, 200)
+  assert.deepEqual(summarizeRules([]), { total: 0, permanent: 0, temporary: 0, maxRules: 200 })
+  const list = [
+    { id: 'a' },
+    { id: 'b', expiresAt: '' },
+    { id: 'c', expiresAt: '   ' },
+    { id: 'd', expiresAt: '2027-01-01T00:00:00+08:00' }
+  ]
+  assert.deepEqual(summarizeRules(list), { total: 4, permanent: 3, temporary: 1, maxRules: 200 })
+})
+
+test('validateRuleDraft validates priority, exclusive, deploy block and excludePatterns', () => {
+  const base = { id: 'r', name: '规则', enabled: true, bot: 'Bot', kind: 'direct', targets: ['u'], prefix: 'bug' }
+  assert.deepEqual(validateRuleDraft(base), [])
+  assert.deepEqual(validateRuleDraft({ ...base, priority: 0, exclusive: false, blockDeployBroadcast: true, excludePatterns: [] }), [])
+  assert.deepEqual(validateRuleDraft({ ...base, priority: -3.5, exclusive: true, blockDeployBroadcast: false, excludePatterns: ['^巡检', '/foo/i'] }), [])
+  assert.match(validateRuleDraft({ ...base, priority: 'abc' }).join('\n'), /优先级需为有限数值/)
+  assert.match(validateRuleDraft({ ...base, priority: Infinity }).join('\n'), /优先级需为有限数值/)
+  assert.match(validateRuleDraft({ ...base, exclusive: 'yes' }).join('\n'), /exclusive 需为布尔值/)
+  assert.match(validateRuleDraft({ ...base, blockDeployBroadcast: 'no' }).join('\n'), /部署播报拦截开关需为布尔值/)
+  assert.match(validateRuleDraft({ ...base, excludePatterns: '^x' }).join('\n'), /排除正则需为字符串数组/)
+  assert.match(validateRuleDraft({ ...base, excludePatterns: [''] }).join('\n'), /排除正则不能为空/)
+  assert.match(validateRuleDraft({ ...base, excludePatterns: ['('] }).join('\n'), /排除正则无效/)
+  assert.match(validateRuleDraft({ ...base, excludePatterns: ['(a+)+'] }).join('\n'), /排除正则无效/)
+  assert.match(validateRuleDraft({ ...base, excludePatterns: ['x'.repeat(MAX_EXCLUDE_PATTERN_CHARS + 1)] }).join('\n'), /排除正则过长/)
+  const copy = duplicateRule({ ...base, priority: 5, exclusive: true, blockDeployBroadcast: false, excludePatterns: ['^x'] }, 'r2')
+  assert.equal(copy.priority, 5)
+  assert.equal(copy.exclusive, true)
+  assert.equal(copy.blockDeployBroadcast, false)
+  assert.deepEqual(copy.excludePatterns, ['^x'])
 })
